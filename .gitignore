@@ -2,6 +2,7 @@
 dist/
 build/
 *.spec
+!NaroEditor.spec
 
 # Python
 __pycache__/
@@ -16,3 +17,4 @@ __pycache__/
 
 # Test
 test/
+/tmp/

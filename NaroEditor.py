@@ -11,6 +11,8 @@ import re
 import json
 import time
 import shutil
+import tempfile
+import hashlib
 import ctypes
 import ctypes.wintypes
 import chardet
@@ -23,7 +25,7 @@ from PyQt6.QtWidgets import (
     QTextBrowser, QComboBox, QInputDialog, QMenu,
     QGraphicsView, QGraphicsScene, QProgressDialog,
 )
-from PyQt6.QtCore import Qt, QRect, QRectF, QSize, QModelIndex, pyqtSignal, QTimer, QPoint, QEvent, QByteArray, QFileSystemWatcher, QObject, QSizeF, QPointF, QThread
+from PyQt6.QtCore import QSaveFile, QIODevice, Qt, QRect, QRectF, QSize, QModelIndex, pyqtSignal, QTimer, QPoint, QEvent, QByteArray, QFileSystemWatcher, QObject, QSizeF, QPointF, QThread
 from PyQt6.QtGui import (
     QFont, QFontMetrics, QFontMetricsF, QPainter, QColor, QTextCursor, QKeySequence,
     QTextOption, QStandardItemModel, QStandardItem,
@@ -33,7 +35,7 @@ from PyQt6.QtGui import (
 )
 
 
-APP_VERSION = "1.2.34"
+APP_VERSION = "1.3.0"
 _GITHUB_API_LATEST = "https://api.github.com/repos/s1675dis/NaroEditor/releases/latest"
 
 # アップデータのパス（AppData\Roaming\NaroEditor\NaroEditorUpdater.exe）
@@ -42,35 +44,20 @@ _UPDATER_NAME = "NaroEditorUpdater.exe"
 _UPDATER_PATH = os.path.join(_UPDATER_DIR, _UPDATER_NAME)
 
 
+def _notify_updater() -> None:
+    """更新後、メインウィンドウが表示されイベントループが開始したことを通知する。"""
+    name = os.environ.pop("NAROEDITOR_READY_EVENT", "")
+    if not name.startswith("Local\\NaroEditor.Ready.") or sys.platform != "win32":
+        return
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenEventW.restype = ctypes.wintypes.HANDLE
+    handle = kernel.OpenEventW(0x0002, False, name)  # EVENT_MODIFY_STATE
+    if handle:
+        try:
+            kernel.SetEvent(ctypes.wintypes.HANDLE(handle))
+        finally:
+            kernel.CloseHandle(ctypes.wintypes.HANDLE(handle))
 
-def _cleanup_mei_cache() -> None:
-    current = os.path.normcase(getattr(sys, "_MEIPASS", "").rstrip(os.sep))
-
-    def _sweep(cache_dir: str) -> None:
-        if not os.path.isdir(cache_dir):
-            return
-        for name in os.listdir(cache_dir):
-            if not name.startswith("_MEI"):
-                continue
-            path = os.path.join(cache_dir, name)
-            if not os.path.isdir(path):
-                continue
-            if current and os.path.normcase(path) == current:
-                continue
-            try:
-                shutil.rmtree(path, ignore_errors=True)
-            except Exception:
-                pass
-
-    # v1.2.21+: 正規の展開先。スペック runtime_tmpdir で固定済み。
-    appdata = os.environ.get("APPDATA", "")
-    if appdata:
-        _sweep(os.path.join(appdata, "NaroEditor", "runtime"))
-
-    # v1.2.13 以前の TEMP 誤設定による遺物（%LOCALAPPDATA%\NaroEditor\_MEI*）を削除。
-    local_appdata = os.environ.get("LOCALAPPDATA", "")
-    if local_appdata:
-        _sweep(os.path.join(local_appdata, "NaroEditor"))
 
 # ---------------------------------------------------------------------------
 # One Dark / Pulsar Night colour palette
@@ -305,19 +292,7 @@ class FileLockManager:
     def lock(self, path: str) -> None:
         key = self._norm(path)
         self._counts[key] = self._counts.get(key, 0) + 1
-        if key in self._handles:
-            return
-        h = ctypes.windll.kernel32.CreateFileW(
-            path,
-            self._GENERIC_READ,
-            self._FILE_SHARE_READ | self._FILE_SHARE_WRITE,   # DELETE なし
-            None,
-            self._OPEN_EXISTING,
-            self._FILE_ATTRIBUTE_NORMAL,
-            None,
-        )
-        if h != self._INVALID_HANDLE:
-            self._handles[key] = h
+        self.restore_lock(path)
 
     def unlock(self, path: str) -> None:
         if not path:
@@ -330,11 +305,11 @@ class FileLockManager:
         self._counts.pop(key, None)
         h = self._handles.pop(key, None)
         if h is not None:
-            ctypes.windll.kernel32.CloseHandle(h)
+            ctypes.windll.kernel32.CloseHandle(ctypes.wintypes.HANDLE(h))
 
     def unlock_all(self) -> None:
         for h in self._handles.values():
-            ctypes.windll.kernel32.CloseHandle(h)
+            ctypes.windll.kernel32.CloseHandle(ctypes.wintypes.HANDLE(h))
         self._handles.clear()
         self._counts.clear()
 
@@ -344,7 +319,7 @@ class FileLockManager:
         key = self._norm(path)
         h = self._handles.pop(key, None)
         if h is not None:
-            ctypes.windll.kernel32.CloseHandle(h)
+            ctypes.windll.kernel32.CloseHandle(ctypes.wintypes.HANDLE(h))
             return True
         return False
 
@@ -352,7 +327,9 @@ class FileLockManager:
         """temp_unlock 後にリネームが失敗した場合、ハンドルを再取得する。"""
         key = self._norm(path)
         if self._counts.get(key, 0) > 0 and key not in self._handles:
-            h = ctypes.windll.kernel32.CreateFileW(
+            create_file = ctypes.windll.kernel32.CreateFileW
+            create_file.restype = ctypes.wintypes.HANDLE
+            h = create_file(
                 path,
                 self._GENERIC_READ,
                 self._FILE_SHARE_READ | self._FILE_SHARE_WRITE,
@@ -369,14 +346,7 @@ class FileLockManager:
         if count == 0:
             return
         self._counts[new_key] = count
-        h = ctypes.windll.kernel32.CreateFileW(
-            new_path,
-            self._GENERIC_READ,
-            self._FILE_SHARE_READ | self._FILE_SHARE_WRITE,
-            None, self._OPEN_EXISTING, self._FILE_ATTRIBUTE_NORMAL, None,
-        )
-        if h != self._INVALID_HANDLE:
-            self._handles[new_key] = h
+        self.restore_lock(new_path)
 
 
 # ---------------------------------------------------------------------------
@@ -527,6 +497,14 @@ class SearchReplaceDialog(QDialog):
         self.setModal(False)
         self.setMinimumWidth(420)
         self._build_ui()
+        self._search.textChanged.connect(self._reset_search)
+        self._re_cb.toggled.connect(self._reset_search)
+        self._case_cb.toggled.connect(self._reset_search)
+
+    def _reset_search(self) -> None:
+        self._current = -1
+        self._matches = []
+        self._set_status("")
 
     def _build_ui(self) -> None:
         self.setStyleSheet(f"QDialog {{ background: {C['bg_panel']}; }}")
@@ -602,8 +580,12 @@ class SearchReplaceDialog(QDialog):
 
     def _jump(self, start: int, end: int) -> None:
         cur = self._editor.textCursor()
-        cur.setPosition(start)
-        cur.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
+        # Python の文字位置を QTextCursor の UTF-16 コード単位に変換する。
+        text = self._editor.toPlainText()
+        pos = len(text[:start].encode("utf-16-le")) // 2
+        cur.setPosition(pos)
+        cur.setPosition(pos + len(text[start:end].encode("utf-16-le")) // 2,
+                        QTextCursor.MoveMode.KeepAnchor)
         self._editor.setTextCursor(cur)
         self._editor.ensureCursorVisible()
 
@@ -627,27 +609,62 @@ class SearchReplaceDialog(QDialog):
         if not self._matches:
             self._set_status("見つかりませんでした", ok=False)
             return
-        self._current = (self._current - 1) % len(self._matches)
+        self._current = (max(0, self._current) - 1) % len(self._matches)
         self._jump(*self._matches[self._current])
         self._set_status(f"{self._current + 1} / {len(self._matches)} 件")
 
     def _replace_one(self) -> None:
+        if self._editor.isReadOnly():
+            self._set_status("書き換え禁止です", ok=False)
+            return
         pat = self._pattern()
         if pat is None:
             return
         cur = self._editor.textCursor()
         if cur.hasSelection():
-            selected = cur.selectedText().replace(" ", "\n")
-            if pat.fullmatch(selected):
-                cur.insertText(self._unescape(self._replace.text()))
+            prefix = QTextCursor(cur)
+            prefix.setPosition(cur.selectionStart())
+            prefix.setPosition(0, QTextCursor.MoveMode.KeepAnchor)
+            start = len(prefix.selectedText())
+            match = pat.match(self._editor.toPlainText(), start)
+            if match and match.end() == start + len(cur.selectedText()):
+                replacement = self._unescape(self._replace.text())
+                try:
+                    if self._re_cb.isChecked():
+                        replacement = match.expand(replacement)
+                except (re.error, IndexError) as exc:
+                    self._set_status(str(exc), ok=False)
+                    return
+                cur.insertText(replacement)
+                # 置換により件数が変わっても、挿入した文字列の直後から探す。
+                self._matches = self._collect()
+                if not self._matches:
+                    self._current = -1
+                    self._set_status("1 件置換しました")
+                    return
+                self._current = next((i for i, (a, _) in enumerate(self._matches)
+                                      if a >= start + len(replacement)), 0)
+                self._jump(*self._matches[self._current])
+                self._set_status(f"{self._current + 1} / {len(self._matches)} 件")
+                return
         self._find_next()
 
     def _replace_all(self) -> None:
+        if self._editor.isReadOnly():
+            self._set_status("書き換え禁止です", ok=False)
+            return
         pat = self._pattern()
         if pat is None:
             return
         content = self._editor.toPlainText()
-        new_content, count = pat.subn(self._unescape(self._replace.text()), content)
+        replacement = self._unescape(self._replace.text())
+        try:
+            repl = replacement if self._re_cb.isChecked() else lambda m: replacement
+            new_content, count = pat.subn(repl, content)
+        except (re.error, IndexError) as exc:
+            self._set_status(str(exc), ok=False)
+            return
+        self._current = -1
         if count:
             cursor = self._editor.textCursor()
             cursor.beginEditBlock()
@@ -930,7 +947,7 @@ class CodeEditor(QPlainTextEdit):
         act.triggered.connect(self.paste)
 
         act = menu.addAction("削除")
-        act.setEnabled(has_sel)
+        act.setEnabled(has_sel and not self.isReadOnly())
         act.triggered.connect(lambda: self.textCursor().removeSelectedText())
 
         menu.addSeparator()
@@ -2535,81 +2552,100 @@ class _SplitOverlay(QWidget):
 # ---------------------------------------------------------------------------
 class _UpdateChecker(QThread):
     """GitHub releases API を非同期で問い合わせ、新バージョンがあれば通知する。"""
-    update_available = pyqtSignal(str, str, str)  # (version, naro_url, updater_url)
-    no_update        = pyqtSignal()               # 最新バージョン使用中
-    check_error      = pyqtSignal()               # ネットワーク／解析エラー
-
     def __init__(self, current_version: str, parent=None):
         super().__init__(parent)
         self._current = current_version
+        self.release = None
+        self.error = ""
 
     def run(self) -> None:
         try:
-            import urllib.request as _ur
-            req = _ur.Request(
-                _GITHUB_API_LATEST,
-                headers={"User-Agent": f"NaroEditor/{self._current}"},
-            )
-            with _ur.urlopen(req, timeout=10) as resp:
-                data = json.loads(resp.read().decode())
-            tag = data.get("tag_name", "").lstrip("vV")
-            if not tag:
-                self.no_update.emit()
-                return
-            def _ver(s: str) -> tuple:
-                p = list(map(int, s.split(".")))
-                return tuple(p + [0] * max(0, 4 - len(p)))
-            if _ver(tag) <= _ver(self._current):
-                self.no_update.emit()
-                return
-            assets      = {a["name"]: a["browser_download_url"] for a in data.get("assets", [])}
-            naro_url    = assets.get("NaroEditor.exe", "")
-            updater_url = assets.get("NaroEditorUpdater.exe", "")
-            if not naro_url:
-                self.no_update.emit()  # リリースはあるが NaroEditor.exe アセットなし
-                return
-            self.update_available.emit(tag, naro_url, updater_url)
-        except Exception:
-            self.check_error.emit()
+            import urllib.request as request
+            req = request.Request(_GITHUB_API_LATEST, headers={"User-Agent": f"NaroEditor/{self._current}"})
+            with request.urlopen(req, timeout=10) as resp:
+                data = json.load(resp)
+            tag = data["tag_name"].lstrip("vV")
+
+            def version(s: str) -> tuple:
+                parts = list(map(int, s.split(".")))
+                return tuple(parts + [0] * max(0, 4 - len(parts)))
+
+            if version(tag) > version(self._current):
+                assets = {a["name"]: a for a in data["assets"]}
+                # Always use the updater shipped with this release.
+                self.release = (tag, assets[_UPDATER_NAME], assets["NaroEditor.exe"])
+        except Exception as exc:
+            self.error = str(exc) or "リリース情報を取得できませんでした。"
 
 
-# ---------------------------------------------------------------------------
-# Auto-update: download thread
-# ---------------------------------------------------------------------------
+def _remove_download(path: str) -> None:
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
 class _DownloadThread(QThread):
-    """新バージョン EXE を一時ファイルにダウンロードする。"""
-    progress = pyqtSignal(int)   # 0-100
-    finished = pyqtSignal(str)   # 一時ファイルパス
-    error    = pyqtSignal(str)   # エラーメッセージ
+    """両方のファイルを検証してからアップデータを差し替える。"""
+    progress = pyqtSignal(int)
+    label = pyqtSignal(str)
 
-    def __init__(self, url: str, dest: str, parent=None):
+    def __init__(self, updater: dict, editor: dict, parent=None):
         super().__init__(parent)
-        self._url  = url
-        self._dest = dest
+        self._updater = updater
+        self._editor = editor
+        self.source = ""
+        self.error = ""
 
-    def run(self) -> None:
-        try:
-            import urllib.request as _ur
-            req = _ur.Request(self._url, headers={"User-Agent": f"NaroEditor/{APP_VERSION}"})
-            with _ur.urlopen(req, timeout=120) as resp:
-                total = int(resp.headers.get("Content-Length", 0))
-                done  = 0
-                with open(self._dest, "wb") as f:
-                    while True:
-                        chunk = resp.read(65536)
-                        if not chunk:
-                            break
-                        f.write(chunk)
+    def _download(self, asset: dict) -> str:
+        import urllib.request as request
+        req = request.Request(asset["browser_download_url"], headers={"User-Agent": f"NaroEditor/{APP_VERSION}"})
+        total = int(asset["size"])
+        digest = hashlib.sha256()
+        self.label.emit(asset["name"] + " をダウンロード中…")
+        self.progress.emit(0)
+        with request.urlopen(req, timeout=15) as resp:
+            tmp = tempfile.NamedTemporaryFile(dir=_UPDATER_DIR, suffix=".tmp", delete=False)
+            try:
+                with tmp:
+                    done = 0
+                    while chunk := resp.read(65536):
+                        if self.isInterruptionRequested():
+                            raise InterruptedError()
+                        if not done and not chunk.startswith(b"MZ"):
+                            raise ValueError("実行ファイルが無効です。")
+                        tmp.write(chunk)
+                        digest.update(chunk)
                         done += len(chunk)
                         if total > 0:
-                            self.progress.emit(int(done * 100 / total))
-            # MZ ヘッダー検証
-            with open(self._dest, "rb") as f:
-                if f.read(2) != b"MZ":
-                    raise ValueError("ダウンロードしたファイルが無効です。")
-            self.finished.emit(self._dest)
-        except Exception as e:
-            self.error.emit(str(e))
+                            self.progress.emit(min(100, done * 100 // total))
+                    if not done or done != total:
+                        raise ValueError("ダウンロードしたファイルのサイズが一致しません。")
+                    if asset.get("digest") and asset["digest"] != "sha256:" + digest.hexdigest():
+                        raise ValueError("ダウンロードしたファイルのハッシュ値が一致しません。")
+                return tmp.name
+            except Exception:
+                _remove_download(tmp.name)
+                raise
+
+    def run(self) -> None:
+        updater = editor = ""
+        try:
+            updater = self._download(self._updater)
+            if self.isInterruptionRequested():
+                return
+            editor = self._download(self._editor)
+            if self.isInterruptionRequested():
+                return
+            os.replace(updater, _UPDATER_PATH)
+            self.source = editor
+        except Exception as exc:
+            self.error = str(exc) or "ダウンロードに失敗しました。"
+        finally:
+            if updater:
+                _remove_download(updater)
+            if editor and not self.source:
+                _remove_download(editor)
 
 
 # ---------------------------------------------------------------------------
@@ -2643,6 +2679,7 @@ class NaroEditor(QMainWindow):
         self._update_pending: tuple | None = None  # (version, source_path)
         self._build_ui()
         self._build_menu()
+        self._act_check_update.setEnabled(bool(getattr(sys, "frozen", False)))
         self._autosave_timer = QTimer(self)
         self._autosave_timer.setInterval(30_000)
         self._autosave_timer.timeout.connect(self._do_autosave)
@@ -2660,7 +2697,6 @@ class NaroEditor(QMainWindow):
         except OSError:
             pass
         QTimer.singleShot(0, self._restore_session)
-        QTimer.singleShot(0, _cleanup_mei_cache)
         QTimer.singleShot(3000, self._check_for_update)
         QApplication.instance().focusChanged.connect(self._on_focus_changed)
 
@@ -3225,8 +3261,7 @@ class NaroEditor(QMainWindow):
             for i in range(pane.count()):
                 if pane.widget(i) is w:
                     if self._active_pane is not pane:
-                        self._active_pane = pane
-                        self._force_preview_update()
+                        self._on_pane_tab_changed(pane, i)
                     return
 
     def _on_mod_changed(self, editor: CodeEditor, _modified: bool) -> None:
@@ -3267,9 +3302,11 @@ class NaroEditor(QMainWindow):
         for pane in self._panes:
             for i in range(pane.count()):
                 ed = pane.widget(i)
-                if isinstance(ed, CodeEditor) and ed.file_path == path:
-                    self._active_pane = pane
+                if (isinstance(ed, CodeEditor) and ed.file_path
+                        and os.path.normcase(os.path.abspath(ed.file_path)) == os.path.normcase(os.path.abspath(path))):
                     pane.setCurrentIndex(i)
+                    self._on_pane_tab_changed(pane, i)
+                    ed.setFocus()
                     return
 
         # Reuse current tab if it is a pristine blank tab
@@ -3328,27 +3365,46 @@ class NaroEditor(QMainWindow):
         )
         if not path:
             return
+        if not self._write(cur, path, "utf-8"):
+            return
         old_path = cur.file_path
         cur.file_path = path
         cur.file_encoding = "utf-8"
-        self._write(cur, path)
         if old_path:
             self._lock_mgr.unlock(old_path)
         self._lock_mgr.lock(path)
         idx = self._active_pane.currentIndex()
         self._active_pane.setTabText(idx, self._tab_title(cur))
         self._update_window_title()
+        self._update_status()
+        self._force_preview_update()
 
-    def _write(self, editor: CodeEditor, path: str) -> None:
+    def _write(self, editor: CodeEditor, path: str, encoding: str | None = None) -> bool:
         try:
-            with open(path, "w", encoding=editor.file_encoding, errors="replace") as f:
-                f.write(editor.toPlainText())
-            editor.document().setModified(False)
-            # tab title is updated via modificationChanged → _on_mod_changed
-        except Exception as e:
-            QMessageBox.critical(self, "エラー", f"保存できませんでした:\n{e}")
+            # 変換不能な文字を「?」に置換したり、書込み途中で原稿を失ったりしない。
+            data = editor.toPlainText().replace("\n", os.linesep).encode(encoding or editor.file_encoding)
+            out = QSaveFile(path)
+            if not out.open(QIODevice.OpenModeFlag.WriteOnly) or out.write(data) != len(data):
+                raise OSError(out.errorString())
+            locked = self._lock_mgr.temp_unlock(path)
+            try:
+                if not out.commit():
+                    raise OSError(out.errorString())
+            finally:
+                if locked:
+                    self._lock_mgr.restore_lock(path)
+        except UnicodeEncodeError:
+            QMessageBox.warning(self, "保存できません",
+                                "現在の文字コードでは保存できない文字があります。\n「名前を付けて保存」で UTF-8 として保存してください。")
+            return False
+        except (OSError, LookupError) as exc:
+            QMessageBox.critical(self, "エラー", f"保存できませんでした:\n{exc}")
+            return False
+        editor.document().setModified(False)
+        return True
 
     def closeEvent(self, event) -> None:
+        active_editor = self._editor
         preview_open = (
             (self._preview_mode == "float" and self._preview is not None)
             or (self._preview_mode == "dock" and self._dock_pane.isVisible())
@@ -3376,16 +3432,28 @@ class NaroEditor(QMainWindow):
                     if isinstance(ed, CodeEditor) and ed.document().isModified():
                         event.ignore()
                         return
+        if self._update_pending is not None:
+            version, source = self._update_pending
+            try:
+                self._start_updater_process(version, source)
+            except OSError as exc:
+                QMessageBox.critical(self, "アップデート", f"アップデータを起動できませんでした。\n{exc}")
+                event.ignore()
+                return
+            self._update_pending = None
         # Save session state
         session_files = []
+        active_tab = 0
         for pane in self._panes:
             for i in range(pane.count()):
                 ed = pane.widget(i)
                 if isinstance(ed, CodeEditor) and ed.file_path:
+                    if ed is active_editor:
+                        active_tab = len(session_files)
                     session_files.append(ed.file_path)
         cfg = _load_cfg()
         cfg["session_files"] = session_files
-        cfg["session_active_tab"] = self._active_pane.currentIndex()
+        cfg["session_active_tab"] = active_tab
         cfg["session_preview_open"] = preview_open
         cfg["preview_mode"] = self._preview_mode
         cfg["splitter_sizes"] = self._main_splitter.sizes()
@@ -3395,10 +3463,6 @@ class NaroEditor(QMainWindow):
             self._preview.close()
         self._lock_mgr.unlock_all()
         self._clear_recovery()
-        if self._update_pending is not None:
-            version, source = self._update_pending
-            self._update_pending = None
-            self._start_updater_process(version, source)
         event.accept()
 
     def _restore_session(self) -> None:
@@ -3437,169 +3501,95 @@ class NaroEditor(QMainWindow):
     # ------------------------------------------------------------------
     # Auto-update
     # ------------------------------------------------------------------
-    def _check_for_update(self) -> None:
-        if not getattr(sys, "frozen", False):
-            return
-        self._update_checker = _UpdateChecker(APP_VERSION, self)
-        self._update_checker.update_available.connect(self._on_update_available)
-        self._update_checker.start()
-
     def _check_for_update_manual(self) -> None:
+        self._check_for_update(manual=True)
+
+    def _check_for_update(self, manual: bool = False) -> None:
+        if not getattr(sys, "frozen", False) or not self._act_check_update.isEnabled():
+            return
         self._act_check_update.setEnabled(False)
         self._act_check_update.setText("確認中…")
         checker = _UpdateChecker(APP_VERSION, self)
-        self._manual_update_checker = checker
 
-        def _restore_action():
-            self._act_check_update.setEnabled(True)
+        def checked():
             self._act_check_update.setText("アップデートを確認")
+            if checker.release:
+                version, updater, editor = checker.release
+                answer = QMessageBox.question(
+                    self, "アップデートの確認",
+                    f"NaroEditor v{version} が公開されています。\n今すぐ更新して再起動しますか？",
+                )
+                if answer == QMessageBox.StandardButton.Yes:
+                    self._download_update(version, updater, editor)
+                    return
+            elif manual:
+                if checker.error:
+                    QMessageBox.warning(self, "アップデートの確認", f"更新を確認できませんでした。\n{checker.error}")
+                else:
+                    QMessageBox.information(self, "アップデートの確認",
+                                            f"NaroEditor は最新バージョン (v{APP_VERSION}) です。")
+            self._act_check_update.setEnabled(True)
 
-        def _on_no_update():
-            _restore_action()
-            QMessageBox.information(
-                self, "アップデートの確認",
-                f"NaroEditor は最新バージョン (v{APP_VERSION}) です。",
-            )
+        checker.finished.connect(checked)
+        self._run_update_thread(checker)
 
-        def _on_error():
-            _restore_action()
-            QMessageBox.warning(
-                self, "アップデートの確認",
-                "アップデートの確認に失敗しました。\nネットワーク接続を確認してください。",
-            )
+    def _run_update_thread(self, thread: QThread) -> None:
+        # 終了時に実行中の QThread が破棄されるとプロセスが異常終了する。
+        app = QApplication.instance()
+        app.aboutToQuit.connect(thread.requestInterruption)
+        app.aboutToQuit.connect(thread.wait)
+        thread.finished.connect(thread.deleteLater)
+        thread.start()
 
-        def _on_available(version: str, naro_url: str, updater_url: str):
-            _restore_action()
-            self._on_update_available(version, naro_url, updater_url)
-
-        checker.update_available.connect(_on_available)
-        checker.no_update.connect(_on_no_update)
-        checker.check_error.connect(_on_error)
-        checker.start()
-
-    def _on_update_available(self, version: str, naro_url: str, updater_url: str) -> None:
-        ret = QMessageBox.question(
-            self,
-            "アップデートの確認",
-            f"NaroEditor v{version} が公開されています。\n今すぐアップデートしますか？",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.Yes,
-        )
-        if ret != QMessageBox.StandardButton.Yes:
-            return
-
-        if not os.path.isfile(_UPDATER_PATH) and not updater_url:
-            QMessageBox.warning(
-                self, "アップデート",
-                "アップデータが見つかりません。\n"
-                f"{_UPDATER_DIR} に NaroEditorUpdater.exe を配置してください。",
-            )
-            return
-
-        tmp_naro = os.path.join(_UPDATER_DIR, f"NaroEditor_{version}_new.exe")
-
-        dlg = QProgressDialog("", None, 0, 100, self)
+    def _download_update(self, version: str, updater: dict, editor: dict) -> None:
+        dlg = QProgressDialog("", "キャンセル", 0, 100, self)
         dlg.setWindowTitle("アップデート")
         dlg.setWindowModality(Qt.WindowModality.ApplicationModal)
-        dlg.setMinimumDuration(0)
         dlg.setAutoClose(False)
-        dlg.setValue(0)
+        dlg.setAutoReset(False)
+        worker = _DownloadThread(updater, editor, self)
+        dlg.canceled.connect(worker.requestInterruption)
+        worker.label.connect(dlg.setLabelText)
+        worker.progress.connect(dlg.setValue)
 
-        def _on_error(msg: str) -> None:
-            dlg.close()
-            QMessageBox.critical(self, "アップデート", f"ダウンロードに失敗しました。\n{msg}")
+        def downloaded():
+            cancelled = dlg.wasCanceled()
+            dlg.hide()
+            dlg.deleteLater()
+            self._act_check_update.setEnabled(True)
+            if cancelled:
+                if worker.source:
+                    _remove_download(worker.source)
+            elif worker.error:
+                QMessageBox.critical(self, "アップデート", f"更新の準備に失敗しました。\n{worker.error}")
+            elif worker.source:
+                self._apply_update(version, worker.source)
 
-        def _start_naro_dl() -> None:
-            dlg.setLabelText(f"NaroEditor v{version} をダウンロード中…")
-            dlg.setValue(0)
-            self._dl_thread = _DownloadThread(naro_url, tmp_naro, self)
-            self._dl_thread.progress.connect(dlg.setValue)
-            def _on_naro_done(path: str) -> None:
-                dlg.close()
-                has_unsaved = any(
-                    isinstance(pane.widget(i), CodeEditor)
-                    and pane.widget(i).document().isModified()
-                    for pane in self._panes
-                    for i in range(pane.count())
-                )
-                if has_unsaved:
-                    self._update_pending = (version, path)
-                    QMessageBox.information(
-                        self, "アップデート準備完了",
-                        f"NaroEditor v{version} のダウンロードが完了しました。\n\n"
-                        "未保存のファイルがあります。\n"
-                        "保存またはキャンセルが完了次第、アップデートを開始します。",
-                    )
-                else:
-                    QTimer.singleShot(0, lambda: self._launch_updater(version, path))
-            self._dl_thread.finished.connect(_on_naro_done)
-            self._dl_thread.error.connect(_on_error)
-            self._dl_thread.start()
+        worker.finished.connect(downloaded)
+        dlg.show()
+        self._run_update_thread(worker)
 
-        if updater_url:
-            tmp_updater = os.path.join(_UPDATER_DIR, "NaroEditorUpdater_new.exe")
-            dlg.setLabelText("アップデータを更新中…")
-
-            def _on_updater_done(path: str) -> None:
-                copy_ok = False
-                try:
-                    os.makedirs(_UPDATER_DIR, exist_ok=True)
-                    shutil.copy2(path, _UPDATER_PATH)
-                    copy_ok = True
-                except OSError:
-                    pass
-                finally:
-                    try:
-                        os.remove(path)
-                    except OSError:
-                        pass
-                if not copy_ok:
-                    if not os.path.isfile(_UPDATER_PATH):
-                        dlg.close()
-                        QMessageBox.critical(
-                            self, "アップデート",
-                            "アップデータの更新に失敗し、既存のアップデータも見つかりません。\n"
-                            "アップデートを中止します。",
-                        )
-                        return
-                    QMessageBox.warning(
-                        self, "アップデート",
-                        "アップデータの更新に失敗しました。\n"
-                        "既存のアップデータでアップデートを続行します。",
-                    )
-                _start_naro_dl()
-
-            self._updater_dl_thread = _DownloadThread(updater_url, tmp_updater, self)
-            self._updater_dl_thread.progress.connect(dlg.setValue)
-            self._updater_dl_thread.finished.connect(_on_updater_done)
-            self._updater_dl_thread.error.connect(_on_error)
-            self._updater_dl_thread.start()
-        else:
-            _start_naro_dl()
-
-        dlg.exec()
+    def _apply_update(self, version: str, source: str) -> None:
+        # 通常終了と同じ保存確認を通す。キャンセル後の終了で勝手に更新しない。
+        self._update_pending = (version, source)
+        if not self.close():
+            self._update_pending = None
+            _remove_download(source)
 
     def _start_updater_process(self, version: str, source: str) -> None:
-        """NaroEditorUpdater.exe をデタッチ起動する（アプリ終了は行わない）。"""
         import subprocess
-        os.environ.pop("_MEIPASS2", None)
+        if not getattr(sys, "frozen", False):
+            raise OSError("更新できるのは配布版の EXE のみです。")
         env = os.environ.copy()
+        env.pop("_MEIPASS2", None)
+        env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+        # onefile の親プロセスは Python 終了後に展開先を片付けてから終了する。
         subprocess.Popen(
-            [_UPDATER_PATH,
-             "--pid",     str(os.getpid()),
-             "--source",  source,
-             "--target",  sys.executable,
-             "--version", version],
+            [_UPDATER_PATH, "--pid", str(os.getppid()), "--source", source,
+             "--target", sys.executable, "--version", version],
             creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP,
             env=env,
         )
-
-    def _launch_updater(self, version: str, source: str) -> None:
-        """ダウンロード済み EXE を渡して NaroEditorUpdater.exe を起動し、自身は終了する。"""
-        self._start_updater_process(version, source)
-        self._lock_mgr.unlock_all()
-        self._clear_recovery()
-        QApplication.instance().quit()
 
     # ------------------------------------------------------------------
     # Crash recovery
@@ -3795,9 +3785,9 @@ class NaroEditor(QMainWindow):
         if ed is not self._editor:
             return
         new_count = ed.document().blockCount()
-        block_changed = (new_count != self._preview_editor_block_count)
-        self._preview_editor_block_count = new_count
-        if block_changed:
+        # 比較対象は最後に描画した行数。描画前の連続入力で全更新を取り消さない。
+        pending_full = self._preview_update_timer.isActive() and self._preview_dirty_lines is None
+        if pending_full or new_count != self._preview_editor_block_count:
             self._preview_dirty_lines = None
             self._preview_update_timer.start(0)
         else:
@@ -3814,6 +3804,7 @@ class NaroEditor(QMainWindow):
 
     def _force_preview_update(self) -> None:
         """強制的に全再構築でプレビューを更新する（タブ切替・テーマ変更等）。"""
+        self._preview_update_timer.stop()
         self._preview_dirty_lines = None
         self._do_preview_update()
 
@@ -3869,32 +3860,37 @@ class NaroEditor(QMainWindow):
     # ------------------------------------------------------------------
     # Edit menu actions
     # ------------------------------------------------------------------
+    @property
+    def _writable_editor(self) -> CodeEditor | None:
+        editor = self._editor
+        return editor if editor is not None and not editor.isReadOnly() else None
+
     def _undo(self) -> None:
-        if e := self._editor: e.undo()
+        if e := self._writable_editor: e.undo()
 
     def _redo(self) -> None:
-        if e := self._editor: e.redo()
+        if e := self._writable_editor: e.redo()
 
     def _cut(self) -> None:
-        if e := self._editor: e.cut()
+        if e := self._writable_editor: e.cut()
 
     def _copy(self) -> None:
         if e := self._editor: e.copy()
 
     def _paste(self) -> None:
-        if e := self._editor: e.paste()
+        if e := self._writable_editor: e.paste()
 
     def _select_all(self) -> None:
         if e := self._editor: e.selectAll()
 
     def _delete_line(self) -> None:
-        e = self._editor
+        e = self._writable_editor
         if e is None:
             return
         cur = e.textCursor()
         cur.beginEditBlock()
-        cur.movePosition(QTextCursor.MoveOperation.StartOfLine)
-        cur.movePosition(QTextCursor.MoveOperation.EndOfLine,
+        cur.movePosition(QTextCursor.MoveOperation.StartOfBlock)
+        cur.movePosition(QTextCursor.MoveOperation.EndOfBlock,
                          QTextCursor.MoveMode.KeepAnchor)
         if not cur.atEnd():
             cur.movePosition(QTextCursor.MoveOperation.NextCharacter,
@@ -3921,7 +3917,7 @@ class NaroEditor(QMainWindow):
         return s, n
 
     def _indent(self) -> None:
-        e = self._editor
+        e = self._writable_editor
         if e is None:
             return
         cur = e.textCursor()
@@ -3936,7 +3932,7 @@ class NaroEditor(QMainWindow):
         cur.endEditBlock()
 
     def _unindent(self) -> None:
-        e = self._editor
+        e = self._writable_editor
         if e is None:
             return
         cur = e.textCursor()
@@ -3957,7 +3953,7 @@ class NaroEditor(QMainWindow):
         cur.endEditBlock()
 
     def _to_uppercase(self) -> None:
-        e = self._editor
+        e = self._writable_editor
         if e is None:
             return
         cur = e.textCursor()
@@ -3965,7 +3961,7 @@ class NaroEditor(QMainWindow):
             cur.insertText(cur.selectedText().upper())
 
     def _to_lowercase(self) -> None:
-        e = self._editor
+        e = self._writable_editor
         if e is None:
             return
         cur = e.textCursor()
@@ -3973,7 +3969,7 @@ class NaroEditor(QMainWindow):
             cur.insertText(cur.selectedText().lower())
 
     def _delete_selection(self) -> None:
-        e = self._editor
+        e = self._writable_editor
         if e is None:
             return
         cur = e.textCursor()
@@ -3984,7 +3980,7 @@ class NaroEditor(QMainWindow):
         e.setTextCursor(cur)
 
     def _quote_paste(self) -> None:
-        e = self._editor
+        e = self._writable_editor
         if e is None:
             return
         text = QApplication.clipboard().text()
@@ -3994,7 +3990,7 @@ class NaroEditor(QMainWindow):
         e.textCursor().insertText(quoted)
 
     def _to_hankaku(self) -> None:
-        e = self._editor
+        e = self._writable_editor
         if e is None:
             return
         cur = e.textCursor()
@@ -4012,7 +4008,7 @@ class NaroEditor(QMainWindow):
         cur.insertText("".join(result))
 
     def _to_zenkaku(self) -> None:
-        e = self._editor
+        e = self._writable_editor
         if e is None:
             return
         cur = e.textCursor()
@@ -4030,7 +4026,7 @@ class NaroEditor(QMainWindow):
         cur.insertText("".join(result))
 
     def _space_indent(self) -> None:
-        e = self._editor
+        e = self._writable_editor
         if e is None:
             return
         cur = e.textCursor()
@@ -4042,7 +4038,7 @@ class NaroEditor(QMainWindow):
         cur.endEditBlock()
 
     def _space_unindent(self) -> None:
-        e = self._editor
+        e = self._writable_editor
         if e is None:
             return
         cur = e.textCursor()
@@ -4061,7 +4057,7 @@ class NaroEditor(QMainWindow):
         cur.endEditBlock()
 
     def _delete_newlines(self) -> None:
-        e = self._editor
+        e = self._writable_editor
         if e is None:
             return
         cur = e.textCursor()
@@ -4084,7 +4080,7 @@ class NaroEditor(QMainWindow):
     )
 
     def _para_indent(self) -> None:
-        e = self._editor
+        e = self._writable_editor
         if e is None:
             return
         doc = e.document()
@@ -4111,7 +4107,7 @@ class NaroEditor(QMainWindow):
         cur.endEditBlock()
 
     def _ruby_narou(self) -> None:
-        e = self._editor
+        e = self._writable_editor
         if e is None:
             return
         cur = e.textCursor()
@@ -4124,7 +4120,7 @@ class NaroEditor(QMainWindow):
         e.setTextCursor(cur)
 
     def _ruby_pixiv(self) -> None:
-        e = self._editor
+        e = self._writable_editor
         if e is None:
             return
         cur = e.textCursor()
@@ -4139,7 +4135,7 @@ class NaroEditor(QMainWindow):
         e.setTextCursor(cur)
 
     def _bouten_narou(self) -> None:
-        e = self._editor
+        e = self._writable_editor
         if e is None:
             return
         cur = e.textCursor()
@@ -4151,7 +4147,7 @@ class NaroEditor(QMainWindow):
         cur.insertText(result)
 
     def _bouten_pixiv(self) -> None:
-        e = self._editor
+        e = self._writable_editor
         if e is None:
             return
         cur = e.textCursor()
@@ -4383,4 +4379,5 @@ if __name__ == "__main__":
     app.setStyleSheet(APP_QSS)
     window = NaroEditor()
     window.show()
+    QTimer.singleShot(0, _notify_updater)
     sys.exit(app.exec())

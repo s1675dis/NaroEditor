@@ -14,14 +14,13 @@
 using System;
 using System.Diagnostics;
 using System.IO;
-using System.Runtime.InteropServices;
 using System.Threading;
 using System.Windows.Forms;
 
 [assembly: System.Reflection.AssemblyTitle("NaroEditorUpdater")]
 [assembly: System.Reflection.AssemblyDescription("NaroEditor automatic updater")]
 [assembly: System.Reflection.AssemblyProduct("NaroEditor")]
-[assembly: System.Reflection.AssemblyVersion("1.0.0.0")]
+[assembly: System.Reflection.AssemblyVersion("1.3.0.0")]
 
 namespace NaroEditorUpdater
 {
@@ -48,7 +47,7 @@ namespace NaroEditorUpdater
             int pidInt = 0;
             int.TryParse(pid, out pidInt);
 
-            if (source == "" || target == "" || pidInt == 0)
+            if (source == "" || target == "" || pidInt <= 0)
             {
                 MessageBox.Show(
                     "引数が不足しています。",
@@ -64,22 +63,6 @@ namespace NaroEditorUpdater
 
     sealed class UpdaterForm : Form
     {
-        [DllImport("kernel32.dll", SetLastError = true)]
-        static extern IntPtr OpenProcess(
-            uint dwDesiredAccess,
-            [MarshalAs(UnmanagedType.Bool)] bool bInheritHandle,
-            int dwProcessId);
-
-        [DllImport("kernel32.dll")]
-        static extern uint WaitForSingleObject(IntPtr hHandle, uint dwMilliseconds);
-
-        [DllImport("kernel32.dll")]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        static extern bool CloseHandle(IntPtr hObject);
-
-        private const uint SYNCHRONIZE  = 0x00100000;
-        private const uint WAIT_TIMEOUT = 0x00000102;
-
         private readonly Label       _label;
         private readonly ProgressBar _bar;
         private readonly int    _pid;
@@ -88,9 +71,13 @@ namespace NaroEditorUpdater
 
         public UpdaterForm(int pid, string source, string target, string version)
         {
-            _pid = pid; _source = source; _target = target; _version = version;
+            _pid = pid;
+            _source = Path.GetFullPath(source);
+            _target = Path.GetFullPath(target);
+            _version = version;
             _logPath = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                Environment.GetEnvironmentVariable("APPDATA") ??
+                    Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
                 "NaroEditor", "updater.log");
 
             Text            = "NaroEditor アップデート";
@@ -148,88 +135,113 @@ namespace NaroEditorUpdater
             }
         }
 
-        void Worker()
+        void WaitForEditor()
         {
+            Process editor;
+            try { editor = Process.GetProcessById(_pid); }
+            catch (ArgumentException) { return; } // Already exited.
+            using (editor)
+            {
+                if (!editor.WaitForExit(30000))
+                    throw new TimeoutException("NaroEditor が終了しなかったため更新を中止しました。");
+            }
+        }
+
+        void TryDelete(string path)
+        {
+            try { File.Delete(path); }
+            catch (Exception ex) { Log("Cleanup failed: " + ex.Message); }
+        }
+
+        void Install(string backup)
+        {
+            // File.Replace requires files on the same volume, even for portable installs.
+            string staged = backup + ".tmp";
+            if (String.Equals(_source, _target, StringComparison.OrdinalIgnoreCase))
+                throw new IOException("更新元と更新先が同じです。");
             try
             {
-                Log("=== NaroEditorUpdater started, PID=" + Process.GetCurrentProcess().Id
-                    + ", target=" + _target);
-
-                // 1. Wait for NaroEditor to exit
-                Log("Waiting for PID=" + _pid + " to exit...");
-                IntPtr h = OpenProcess(SYNCHRONIZE, false, _pid);
-                if (h != IntPtr.Zero)
-                {
-                    uint waitResult = WaitForSingleObject(h, 30000);
-                    CloseHandle(h);
-                    if (waitResult == WAIT_TIMEOUT)
-                        Log("WaitForSingleObject timed out for PID=" + _pid
-                            + ". Proceeding with file replacement.");
-                }
-                else
-                {
-                    Log("OpenProcess failed for PID=" + _pid
-                        + ", Win32Error=" + Marshal.GetLastWin32Error()
-                        + ". Falling back to sleep.");
-                    Thread.Sleep(2000);
-                }
-                Log("PID=" + _pid + " wait complete.");
-
-                SetStatus(string.Format("NaroEditor v{0} を適用中…", _version), 50);
-                Thread.Sleep(300);
-
-                // 2. Replace target with downloaded file (retry for file locks)
-                Log("Replacing: " + _source + " -> " + _target);
-                string backup = Path.Combine(
-                    Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-                    "NaroEditor", "NaroEditor.exe.bak");
-                for (int i = 0; i < 5; i++)
+                File.Copy(_source, staged);
+                for (int attempt = 1; ; attempt++)
                 {
                     try
                     {
-                        if (File.Exists(_target))
-                        {
-                            File.Replace(_source, _target, backup, true);
-                            try { if (File.Exists(backup)) File.Delete(backup); }
-                            catch (Exception bex) { Log("Backup cleanup failed: " + bex.Message); }
-                        }
-                        else
-                        {
-                            File.Move(_source, _target);
-                        }
-                        Log("File replaced successfully on attempt " + (i + 1) + ".");
+                        File.Replace(staged, _target, backup, true);
                         break;
                     }
                     catch (IOException ex)
                     {
-                        Log("Replace attempt " + (i + 1) + " failed: " + ex.Message);
-                        if (i == 4) throw;
-                        Thread.Sleep(2000);
+                        if (attempt >= 5 || File.Exists(backup)) throw;
+                        Log("Replace failed: " + ex.Message);
+                        Thread.Sleep(1000);
                     }
                 }
+            }
+            finally { TryDelete(staged); }
+            TryDelete(_source);
+        }
 
-                // 3. Update complete — prompt manual restart
-                Log("Update complete. Prompting user to start manually.");
-                BeginInvoke((Action)(() =>
+        void Restart()
+        {
+            string name = @"Local\NaroEditor.Ready." + Guid.NewGuid().ToString("N");
+            using (var ready = new EventWaitHandle(false, EventResetMode.ManualReset, name))
+            {
+                var start = new ProcessStartInfo(_target)
                 {
-                    SetStatus("アップデート完了", 100);
-                    MessageBox.Show(
-                        string.Format("NaroEditor v{0} へのアップデートが完了しました。\n\n", _version) +
-                        "NaroEditor.exe を起動してください。",
-                        "NaroEditor アップデート完了",
-                        MessageBoxButtons.OK,
-                        MessageBoxIcon.Information);
-                    Close();
-                }));
+                    UseShellExecute = false,
+                    WorkingDirectory = Path.GetDirectoryName(_target)
+                };
+                // Older editors also launch this updater with their onefile environment.
+                // The new archive has the same path but its predecessor's _MEI is gone.
+                start.EnvironmentVariables["PYINSTALLER_RESET_ENVIRONMENT"] = "1";
+                start.EnvironmentVariables["NAROEDITOR_READY_EVENT"] = name;
+                using (var child = Process.Start(start))
+                {
+                    Log("Restart PID=" + child.Id + ", PYINSTALLER_RESET_ENVIRONMENT=1");
+                    var elapsed = Stopwatch.StartNew();
+                    while (!ready.WaitOne(200))
+                    {
+                        if (child.HasExited)
+                            throw new Exception("起動中に終了しました (終了コード " + child.ExitCode + ")。");
+                        if (elapsed.ElapsedMilliseconds >= 60000)
+                            throw new TimeoutException("起動完了を確認できませんでした。");
+                    }
+                }
+            }
+            Log("NaroEditor signalled ready.");
+        }
+
+        void Worker()
+        {
+            bool installed = false;
+            string backup = _target + "." + Guid.NewGuid().ToString("N") + ".bak";
+            try
+            {
+                Log("Updating " + _target + " to v" + _version + ", waiting for PID=" + _pid);
+                WaitForEditor();
+                SetStatus("NaroEditor v" + _version + " を適用中…", 50);
+                Install(backup);
+                installed = true;
+                Log("Installed. Backup: " + backup);
+                SetStatus("NaroEditor を再起動中…", 90);
+                Restart();
+                TryDelete(backup);
+                SetStatus("アップデート完了", 100);
+                BeginInvoke((Action)Close);
             }
             catch (Exception ex)
             {
-                Log("EXCEPTION: " + ex.GetType().Name + ": " + ex.Message
-                    + "\r\n" + ex.StackTrace);
-                SetStatus(string.Format("エラー: {0}  (8秒後に自動的に閉じます)", ex.Message), 0);
-                try { if (File.Exists(_source)) File.Delete(_source); } catch { }
-                Thread.Sleep(8000);
-                BeginInvoke((Action)Close);
+                Log("EXCEPTION: " + ex);
+                string message = installed
+                    ? "更新は完了しましたが、再起動を確認できませんでした。\n起動していない場合は手動で起動してください。"
+                    : "アップデートに失敗しました。";
+                message += "\n\n" + ex.Message + "\n" + _target;
+                if (File.Exists(backup)) message += "\n旧版のバックアップ: " + backup;
+                BeginInvoke((Action)(() =>
+                {
+                    MessageBox.Show(this, message, "NaroEditor アップデート", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    Close();
+                }));
             }
         }
     }

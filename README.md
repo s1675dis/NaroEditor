@@ -6,8 +6,7 @@
 
 [Releases](https://github.com/s1675dis/NaroEditor/releases) ページから最新の `NaroEditor.exe` をダウンロードして実行してください。インストール不要です。
 
-> **初回起動について**  
-> 初回はファイルの展開処理が走るため起動に時間がかかります（30秒程度）。2回目以降は通常速度で起動します。
+起動時に実行に必要なファイルを一時フォルダに展開します。更新の確認は起動時に自動で行い、「ヘルプ」からも実行できます。更新を選ぶと、未保存の原稿を確認してから再起動します。保存確認でキャンセルすると更新も中止します。
 
 ## 機能
 
@@ -92,7 +91,36 @@
 
 プロジェクトフォルダ、タブのセッション情報、ウィンドウ位置などが保存されます。
 
+## 開発と検証
+
+バージョンは `MAJOR.MINOR.PATCH` の順です。小さな修正では末尾、機能追加やマイナーチェンジでは中央、大規模な拡張では先頭を進め、下位の桁を 0 に戻します。
+
+Windows で Python 3.14、PyInstaller 6.20.0、.NET Framework 4.x の C# コンパイラを使って検証しています。リポジトリ直下で次の PowerShell コマンドを実行します。
+
+```powershell
+python -m pip install -r requirements.txt PyInstaller==6.20.0
+python -m unittest discover -s tests -v
+$out = "dist\v1.3.0"
+New-Item -ItemType Directory -Path $out -Force | Out-Null
+& "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /target:winexe /optimize+ /codepage:65001 /reference:System.Windows.Forms.dll /reference:System.Drawing.dll /win32icon:NaroEditor.ico "/out:$out\NaroEditorUpdater.exe" NaroEditorUpdater.cs
+python -m PyInstaller --distpath $out NaroEditor.spec
+& .\tests\verify_update.ps1 -OldExe "dist\NaroEditor.exe" -Build $out
+```
+
+最後のテストには旧版（v1.2.34）の EXE を指定します。テストは `tmp` 配下に旧版と新版のコピーを作り、設定を隔離して実際のウィンドウを開閉します。旧版からアップデータが引き継ぐ環境を再現し、展開先の変更、起動完了通知、置換後のファイルのハッシュを確認します。
+
+自動更新には同じ GitHub Release に `NaroEditor.exe` と `NaroEditorUpdater.exe` の両方が必要です。実行ログは `%APPDATA%\NaroEditor\updater.log` に記録されます。起動を確認できなかった場合、旧版は本体と同じフォルダの `.bak` ファイルに残ります。
+
 ## 変更履歴
+
+### v1.3.0
+
+- 更新後の自動再起動を復活。PyInstaller 6.9 以降は同じパスの EXE を子プロセスとして起動すると、旧版の展開先を再利用する場合があります。[公式の再起動手順](https://pyinstaller.org/en/stable/common-issues-and-pitfalls.html#using-sys-executable-to-spawn-subprocesses-that-outlive-the-application-process-implementing-application-restart)に従い、新しいプロセスに `PYINSTALLER_RESET_ENVIRONMENT=1` を指定します。別の起動中のエディタが使う `_MEI*` フォルダの一括削除も廃止しました。
+- 更新ファイルのサイズと、配布元が提供する場合は SHA-256 を照合。更新後は本体から画面の起動通知を受け取ってから旧版のバックアップを削除します。
+- 保存失敗時に元の原稿と保存先を維持。文字コードで表現できない文字は警告し、UTF-8 での保存を案内します。
+- 絵文字や補助漢字を含む文書の検索位置、正規表現の置換、書き換え禁止時の編集、連続入力時のプレビュー更新、分割ペインのアクティブタブ復元を修正しました。
+
+> 過去の DLL エラーに関する記述は各版での調査経過です。v1.2.34 時点では自動再起動を停止していました。
 
 ### v1.2.22
 
