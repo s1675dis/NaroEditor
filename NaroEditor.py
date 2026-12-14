@@ -6,6 +6,7 @@ Kinsoku  : Qt/ICU UAX#14 (WrapAtWordBoundaryOrAnywhere)
 """
 
 import sys
+import math
 import os
 import re
 import json
@@ -35,7 +36,7 @@ from PyQt6.QtGui import (
 )
 
 
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.3.1"
 _GITHUB_API_LATEST = "https://api.github.com/repos/s1675dis/NaroEditor/releases/latest"
 
 # アップデータのパス（AppData\Roaming\NaroEditor\NaroEditorUpdater.exe）
@@ -1462,7 +1463,7 @@ class RubyTextObject(QObject, QTextObjectInterface):
     Qt rich text engine はネイティブ <ruby> 未対応のため、
     QTextObjectInterface でインラインオブジェクトとして描画する。
     intrinsicSize.height = body_fm.ascent() として行高さへの影響をゼロにする。
-    読み仮名の描画は PreviewBrowser.paintEvent のオーバーレイで行う。
+    親文字と読み仮名を同じ位置基準で描画する。
     """
 
     def __init__(self, parent=None):
@@ -1490,6 +1491,14 @@ class RubyTextObject(QObject, QTextObjectInterface):
         painter.setFont(body_font)
         x_base = rect.x() + (w - body_fm.horizontalAdvance(base)) / 2.0
         painter.drawText(QPointF(x_base, rect.bottom()), base)
+        reading = fmt.property(_PROP_READING) or ""
+        rt_font = QFont(body_font)
+        rt_font.setPixelSize(_RUBY_RT_PX)
+        rt_fm = QFontMetricsF(rt_font)
+        painter.setFont(rt_font)
+        x_rt = rect.x() + (w - rt_fm.horizontalAdvance(reading)) / 2
+        y_rt = rect.bottom() - body_fm.ascent() - rt_fm.descent() + self.nudge
+        painter.drawText(QPointF(x_rt, y_rt), reading)
         painter.restore()
 
 
@@ -1516,35 +1525,13 @@ class PreviewBrowser(QTextBrowser):
 
         self.document().setUndoRedoEnabled(False)
 
-        # ルビ位置をブロック番号 + ブロック内オフセットで管理
-        # (block_num, pos_in_block, base, reading)
-        self._rubies: list[tuple[int, int, str, str]] = []
         # 差分更新用キャッシュ
         self._line_cache: list[str] = []
         self._title_cache: str = ""
         self._body_block: QTextBlockFormat | None = None
         self._body_char: QTextCharFormat | None = None
-        # 遅延レンダリング管理
-        self._rendered: set[int] = set()
-        self._line_height_px: float = 0.0
-        self._title_height_px: float = 0.0
         # _apply_margins のキャッシュ（同マージンで setFrameFormat を呼ばないため）
         self._margin_side_cache: int | None = None
-
-    # ------------------------------------------------------------------
-    # Read-only accessors for _PreviewScaleView / PreviewPane
-    # ------------------------------------------------------------------
-    @property
-    def line_count(self) -> int:
-        return len(self._line_cache)
-
-    @property
-    def line_height_px(self) -> float:
-        return self._line_height_px
-
-    @property
-    def title_height_px(self) -> float:
-        return self._title_height_px
 
     def title_matches(self, title: str) -> bool:
         """差分更新の前提確認: タイトルキャッシュと一致するか。"""
@@ -1561,7 +1548,6 @@ class PreviewBrowser(QTextBrowser):
         self._body_block = None
         self._line_cache = []
         self._title_cache = ""
-        self._rendered.clear()
         self._margin_side_cache = None
 
     def _make_body_formats(self) -> tuple[QTextBlockFormat, QTextCharFormat, QFont]:
@@ -1575,21 +1561,18 @@ class PreviewBrowser(QTextBrowser):
         body_block = QTextBlockFormat()
         body_block.setTopMargin(0)
         body_block.setBottomMargin(0)
-        # FixedHeight (type=2): CSS line-height と同じ計算（font_px × line_height px）
-        body_block.setLineHeight(round(th["font_px"] * th["line_height"]), 2)
+        body_block.setLineHeight(round(th["font_px"] * th["line_height"]),
+                                 QTextBlockFormat.LineHeightTypes.FixedHeight.value)
         return body_block, body_char, body_font
 
     def _update_line(self, line_idx: int, new_line: str) -> None:
-        """レンダリング済みの1行をドキュメント内で差し替える。未レンダリング行はスキップ。"""
-        if line_idx not in self._rendered:
-            return
+        """折り返しが変わる場合も、対象の段落だけを差し替える。"""
         title_offset = 1 if self._title_cache.strip() else 0
         block_num = line_idx + title_offset
         doc = self.document()
         block = doc.findBlockByNumber(block_num)
         if not block.isValid():
             return
-        self._rubies = [r for r in self._rubies if r[0] != block_num]
         cursor = QTextCursor(block)
         cursor.movePosition(QTextCursor.MoveOperation.StartOfBlock)
         cursor.movePosition(QTextCursor.MoveOperation.EndOfBlock,
@@ -1599,30 +1582,16 @@ class PreviewBrowser(QTextBrowser):
         cursor.setCharFormat(self._body_char)
         self._insert_line(cursor, new_line, self._body_char)
 
-    def update_preview(self, body: str, title: str = "") -> bool:
-        """プレビューを更新する。
-        True  = 全再構築（_sync_scene_rect が必要）
-        False = 再描画のみ or 変化なし
-        """
+    def update_preview(self, body: str, title: str = "") -> None:
+        """全段落を実際の幅でレイアウトし、スクロール中は文書を変更しない。"""
         new_lines = body.split("\n")
-
-        # 変化なし
-        if (self._body_block is not None
-                and title == self._title_cache
-                and new_lines == self._line_cache):
-            return False
-
-        # ── 行数・タイトル変化なし → QTextDocument の構造はそのまま ──────────
-        # _rendered をクリアして _trigger_render に可視行の再描画を委ねる。
-        # doc.clear() + insertText("\n"*(N-1)) の O(N log N) Qt 操作をスキップ。
-        if (self._body_block is not None
-                and title == self._title_cache
+        if (self._body_block is not None and title == self._title_cache
                 and len(new_lines) == len(self._line_cache)):
-            self._line_cache = new_lines
-            self._rendered.clear()
-            return False  # 高さ変化なし → _sync_scene_rect 不要
+            dirty = {i: text for i, text in enumerate(new_lines) if text != self._line_cache[i]}
+            if dirty:
+                self.update_dirty_lines(dirty)
+            return
 
-        # ── 全再構築パス（行数変化・タイトル変化・初回）──────────────────────
         th = self._theme
         pal = self.palette()
         pal.setColor(QPalette.ColorRole.Base, QColor(th["bg"]))
@@ -1636,13 +1605,10 @@ class PreviewBrowser(QTextBrowser):
         doc = self.document()
         doc.setDefaultFont(body_font)
         doc.clear()
-        self._rubies.clear()
-        self._rendered.clear()
         self._margin_side_cache = None  # doc.clear() でフレーム書式がリセットされるため
         cursor = QTextCursor(doc)
 
-        # フレームtopMargin=20 を基準にタイトルブロック高さを計算
-        title_h = 20.0
+        cursor.beginEditBlock()
         if title.strip():
             t_font = QFont(th["font_qt"])
             t_font.setPixelSize(round(th["title_px"]))
@@ -1656,7 +1622,8 @@ class PreviewBrowser(QTextBrowser):
             t_block = QTextBlockFormat()
             t_block.setTopMargin(th["title_mt"])
             t_block.setBottomMargin(th["title_mb"])
-            t_block.setLineHeight(round(th["title_px"] * th["title_lh"]), 2)
+            t_block.setLineHeight(round(th["title_px"] * th["title_lh"]),
+                                  QTextBlockFormat.LineHeightTypes.FixedHeight.value)
             _ALIGN = {
                 "center": Qt.AlignmentFlag.AlignHCenter,
                 "right":  Qt.AlignmentFlag.AlignRight,
@@ -1670,23 +1637,28 @@ class PreviewBrowser(QTextBrowser):
             cursor.insertText(title.strip())
             cursor.insertBlock(body_block, body_char)
 
-            title_h += (round(th["title_px"] * th["title_lh"])
-                        + th["title_mt"] + th["title_mb"])
-
-        # 全ボディブロックをプレースホルダー（空）として一括挿入。
-        # insertBlock を N 回ループすると O(N²) になるため、
-        # "\n" * (N-1) の一括 insertText でブロック分割を1回のレイアウト更新に集約する。
         cursor.setBlockFormat(body_block)
         cursor.setCharFormat(body_char)
-        if len(new_lines) > 1:
-            cursor.insertText("\n" * (len(new_lines) - 1))
-
-        self._line_cache      = list(new_lines)
-        self._title_cache     = title
-        self._line_height_px  = float(round(th["font_px"] * th["line_height"]))
-        self._title_height_px = title_h
+        # 通常の段落はまとめて挿入し、ルビ・傍点・区切り線だけ個別に書式を設定する。
+        plain = []
+        for i, line in enumerate(new_lines):
+            text = line.rstrip()
+            if "《" not in text and "[[" not in text and not _RE_HR_LINE.match(text):
+                plain.append(text)
+                continue
+            if plain:
+                cursor.insertText("\n".join(plain))
+                cursor.insertBlock(body_block, body_char)
+                plain.clear()
+            self._insert_line(cursor, text, body_char)
+            if i + 1 < len(new_lines):
+                cursor.insertBlock(body_block, body_char)
+        if plain:
+            cursor.insertText("\n".join(plain))
+        self._line_cache = new_lines
+        self._title_cache = title
         self._apply_margins()
-        return True
+        cursor.endEditBlock()
 
     def update_dirty_lines(self, dirty: dict[int, str]) -> bool:
         """指定行のみ差分更新する。全再構築が必要な場合は True を返す。"""
@@ -1694,43 +1666,16 @@ class PreviewBrowser(QTextBrowser):
             return True
         if any(i < 0 or i >= len(self._line_cache) for i in dirty):
             return True
-        for line_idx, text in dirty.items():
-            self._line_cache[line_idx] = text
-            self._update_line(line_idx, text)
+        cursor = QTextCursor(self.document())
+        cursor.beginEditBlock()
+        try:
+            for line_idx, text in dirty.items():
+                if self._line_cache[line_idx] != text:
+                    self._update_line(line_idx, text)
+                    self._line_cache[line_idx] = text
+        finally:
+            cursor.endEditBlock()
         return False
-
-    def render_range(self, first_line: int, last_line: int) -> bool:
-        """first_line..last_line の未レンダリング行をドキュメントに書き込む。
-        1行でも書いたら True を返す。"""
-        if not self._line_cache or self._line_height_px == 0:
-            return False
-        n = len(self._line_cache)
-        first_line = max(0, first_line)
-        last_line  = min(n - 1, last_line)
-        if first_line > last_line:
-            return False
-        title_offset = 1 if self._title_cache.strip() else 0
-        doc = self.document()
-        rendered_any = False
-        for line_idx in range(first_line, last_line + 1):
-            if line_idx in self._rendered:
-                continue
-            block_num = line_idx + title_offset
-            block = doc.findBlockByNumber(block_num)
-            if not block.isValid():
-                continue
-            self._rubies = [r for r in self._rubies if r[0] != block_num]
-            cursor = QTextCursor(block)
-            cursor.movePosition(QTextCursor.MoveOperation.StartOfBlock)
-            cursor.movePosition(QTextCursor.MoveOperation.EndOfBlock,
-                                QTextCursor.MoveMode.KeepAnchor)
-            cursor.removeSelectedText()
-            cursor.setBlockFormat(self._body_block)
-            cursor.setCharFormat(self._body_char)
-            self._insert_line(cursor, self._line_cache[line_idx], self._body_char)
-            self._rendered.add(line_idx)
-            rendered_any = True
-        return rendered_any
 
     def _insert_line(self, cursor: QTextCursor,
                      line: str, base_fmt: QTextCharFormat) -> None:
@@ -1746,6 +1691,10 @@ class PreviewBrowser(QTextBrowser):
             cursor.setBlockFormat(hr_block)
             cursor.setCharFormat(hr_fmt)
             cursor.insertText(s)
+            return
+
+        if "《" not in s and "[[" not in s:
+            cursor.insertText(s, base_fmt)
             return
 
         segs: list[tuple[int, int, str, re.Match]] = []
@@ -1792,8 +1741,6 @@ class PreviewBrowser(QTextBrowser):
     def _insert_ruby(self, cursor: QTextCursor,
                      base: str, reading: str,
                      base_fmt: QTextCharFormat) -> None:
-        # \u30D6\u30ED\u30C3\u30AF\u756A\u53F7 + \u30D6\u30ED\u30C3\u30AF\u5185\u30AA\u30D5\u30BB\u30C3\u30C8\u3067\u8A18\u9332\uFF08\u4ED6\u30D6\u30ED\u30C3\u30AF\u7DE8\u96C6\u306E\u5F71\u97FF\u3092\u53D7\u3051\u306A\u3044\uFF09
-        self._rubies.append((cursor.blockNumber(), cursor.positionInBlock(), base, reading))
         fmt = QTextCharFormat(base_fmt)
         fmt.setObjectType(_RUBY_OBJ_TYPE)
         fmt.setProperty(_PROP_BASE,    base)
@@ -1813,47 +1760,6 @@ class PreviewBrowser(QTextBrowser):
         fmt.setTopMargin(20)
         fmt.setBottomMargin(40)
         self.document().rootFrame().setFrameFormat(fmt)
-
-    def paintEvent(self, event) -> None:
-        super().paintEvent(event)
-        if not self._rubies:
-            return
-
-        doc     = self.document()
-        body_fm = QFontMetricsF(doc.defaultFont())
-        rt_font = QFont(doc.defaultFont())
-        rt_font.setPixelSize(_RUBY_RT_PX)
-        rt_fm   = QFontMetricsF(rt_font)
-        nudge   = self._ruby_obj.nudge
-
-        painter = QPainter(self.viewport())
-        painter.translate(QPointF(-self.horizontalScrollBar().value(),
-                                  -self.verticalScrollBar().value()))
-        painter.setFont(rt_font)
-        painter.setPen(self.palette().color(QPalette.ColorRole.Text))
-
-        for block_num, pos_in_block, base, reading in self._rubies:
-            block = doc.findBlockByNumber(block_num)
-            if not block.isValid():
-                continue
-            layout = block.layout()
-            if layout is None:
-                continue
-            line = layout.lineForTextPosition(pos_in_block)
-            if not line.isValid():
-                continue
-            lx    = line.cursorToX(pos_in_block)[0]
-            obj_w = max(body_fm.horizontalAdvance(base),
-                        rt_fm.horizontalAdvance(reading))
-            rt_w  = rt_fm.horizontalAdvance(reading)
-            doc_x = layout.position().x() + lx + (obj_w - rt_w) / 2.0
-            baseline = (layout.position().y()
-                        + line.position().y()
-                        + line.ascent())
-            doc_y = baseline - body_fm.ascent() - rt_fm.descent() + nudge
-            painter.drawText(QPointF(doc_x, doc_y), reading)
-
-        painter.end()
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
@@ -1897,11 +1803,11 @@ class _PreviewScaleView(QGraphicsView):
         self.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
         self.setBackgroundBrush(self._browser.palette().base())
 
+        # doc.clear() の途中の高さでスクロール位置を先頭に戻さない。
+        # 遅延通知にも現在の文書の高さを使う。
         self._browser.document().documentLayout().documentSizeChanged.connect(
-            self._on_doc_size_changed
+            self._sync_scene_rect, Qt.ConnectionType.QueuedConnection
         )
-        self._rendering = False
-        self.verticalScrollBar().valueChanged.connect(self._on_scroll)
 
     @property
     def browser(self) -> PreviewBrowser:
@@ -1912,29 +1818,14 @@ class _PreviewScaleView(QGraphicsView):
     # ------------------------------------------------------------------
     def update_dirty_lines(self, dirty: dict[int, str]) -> bool:
         """差分行のみ更新する。全再構築が必要な場合は True を返す。"""
-        layout = self._browser.document().documentLayout()
-        layout.blockSignals(True)
-        try:
-            needs_rebuild = self._browser.update_dirty_lines(dirty)
-        finally:
-            layout.blockSignals(False)
+        needs_rebuild = self._browser.update_dirty_lines(dirty)
         if not needs_rebuild:
-            self._trigger_render()
+            self._sync_scene_rect()
         return needs_rebuild
 
     def update_preview(self, body: str, title: str = "") -> None:
-        layout = self._browser.document().documentLayout()
-        layout.blockSignals(True)
-        try:
-            full_rebuild = self._browser.update_preview(body, title)
-        finally:
-            layout.blockSignals(False)
-        # 全再構築時のみ _sync_scene_rect を直接呼ぶ。
-        # 差分更新時は document().size() の O(N) レイアウト再計算を避け、
-        # 高さ変化が生じた場合は _trigger_render 内の _sync_scene_rect が補完する。
-        if full_rebuild:
-            self._sync_scene_rect()
-        self._trigger_render()
+        self._browser.update_preview(body, title)
+        self._sync_scene_rect()
 
     def set_theme(self, theme_id: str) -> None:
         self._browser.set_theme(theme_id)
@@ -1946,13 +1837,15 @@ class _PreviewScaleView(QGraphicsView):
     # Scale
     # ------------------------------------------------------------------
     def set_scale(self, factor: float) -> None:
+        at_end = self._at_end()
         self._scale = factor
         t = QTransform()
         t.scale(factor, factor)
         self.setTransform(t)
         self.updateGeometry()   # レイアウトに最小サイズの再評価を通知
         self._sync_scene_rect()
-        self._trigger_render()
+        if at_end:
+            self._scroll_to_end()
 
     @property
     def scale_factor(self) -> float:
@@ -1967,40 +1860,32 @@ class _PreviewScaleView(QGraphicsView):
     # ------------------------------------------------------------------
     # Internal
     # ------------------------------------------------------------------
-    def _on_doc_size_changed(self, size) -> None:
-        """documentSizeChanged シグナルハンドラ。実際の文書高さで scene rect を更新する。"""
-        self._sync_scene_rect(float(size.height()))
+    def _at_end(self) -> bool:
+        bar = self.verticalScrollBar()
+        return bar.maximum() > 0 and bar.value() == bar.maximum()
 
-    def _sync_scene_rect(self, actual_doc_h: float = 0.0) -> None:
-        """ブラウザの文書高さに合わせてシーンサイズを更新する。
-        actual_doc_h が正の値のとき（render_range 後）はその値を使う。
-        ゼロのとき（初期化・スケール変更など）は数式による推定値を使う。
-        推定値は空プレースホルダー状態（折り返しなし）では正確だが、
-        折り返しのある行が多い場合に過小評価になるため、render 後は必ず
-        document().size() の実測値を渡すこと。
-        """
+    def _scroll_to_end(self) -> None:
+        bar = self.verticalScrollBar()
+        bar.setValue(bar.maximum())
+
+    def _sync_scene_rect(self) -> None:
+        """ズーム・リサイズ時も折り返しと余白を含む Qt の実測値に合わせる。"""
+        at_end = self._at_end()
         br = self._browser
-        if actual_doc_h > 0:
-            doc_h = actual_doc_h
-        else:
-            n  = br.line_count
-            lh = br.line_height_px
-            if n > 0 and lh > 0:
-                # 空プレースホルダー時（初回・全再構築直後）の推定値
-                doc_h = br.title_height_px + n * lh + 40.0
-            else:
-                doc_h = float(br.document().size().height())
-        min_h = self.viewport().height() / self._scale if self._scale > 0 else doc_h
-        h = max(doc_h + 40, min_h)  # +40: コンテンツ末尾に余白を確保（旧実装と同一）
-        h_int = int(h)
-        if br.height() != h_int:
-            br.setFixedHeight(h_int)  # 高さ変化時のみ setFixedHeight（resizeEvent 抑制）
+        doc_h = br.document().size().height()
+        h = math.ceil(max(doc_h + 40, self.viewport().height() / self._scale))
+        if br.height() != h:
+            br.setFixedHeight(h)
         self.setSceneRect(QRectF(0, 0, _PREVIEW_MIN_W, h))
+        if at_end:
+            self._scroll_to_end()
 
     def resizeEvent(self, event) -> None:
+        at_end = self._at_end()
         super().resizeEvent(event)
         self._sync_scene_rect()
-        self._trigger_render()
+        if at_end:
+            self._scroll_to_end()
 
     def wheelEvent(self, event) -> None:
         bar = self.verticalScrollBar()
@@ -2010,55 +1895,6 @@ class _PreviewScaleView(QGraphicsView):
         else:
             bar.setValue(bar.value() - event.angleDelta().y() // 2)
         event.accept()
-
-    # ------------------------------------------------------------------
-    # Lazy rendering
-    # ------------------------------------------------------------------
-    def _visible_line_range(self) -> tuple[int, int]:
-        """現在の表示範囲 ±2倍バッファに対応する行番号範囲を返す。"""
-        br = self._browser
-        n = br.line_count
-        if n == 0 or br.line_height_px <= 0:
-            return (0, -1)
-        # QGraphicsView のスクロール値はビューポートピクセル座標 → スケールで割ってシーン座標に変換
-        doc_top = float(self.verticalScrollBar().value()) / max(self._scale, 0.01)
-        doc_vis = self.viewport().height() / max(self._scale, 0.01)
-        buffer  = doc_vis * 2.0
-        title_h = br.title_height_px
-        lh      = br.line_height_px
-        first = max(0, int((doc_top - buffer - title_h) / lh))
-        last  = min(n - 1, int((doc_top + doc_vis + buffer - title_h) / lh) + 1)
-        return (first, last)
-
-    def _trigger_render(self) -> None:
-        """可視範囲 ±2画面バッファの未レンダリング行を書き込む。"""
-        if self._rendering:
-            return
-        self._rendering = True
-        try:
-            first, last = self._visible_line_range()
-            if first > last:
-                return
-            layout = self._browser.document().documentLayout()
-            layout.blockSignals(True)
-            try:
-                rendered = self._browser.render_range(first, last)
-            finally:
-                layout.blockSignals(False)
-            if rendered:
-                # blockSignals(False) 直後に Qt がレイアウト計算済みの document().size() を
-                # 返すため、折り返し行を含む実際の文書高さを O(1) で取得できる。
-                # この実測値を _sync_scene_rect に渡し、n×lh の過小推定を修正する。
-                actual_h = float(self._browser.document().size().height())
-                self._sync_scene_rect(actual_h)
-                # blockSignals により layout の update(rect) シグナルが抑制されているため
-                # 明示的に再描画を要求する（QGraphicsProxyWidget 経由でも確実に反映）
-                self.scene().update()
-        finally:
-            self._rendering = False
-
-    def _on_scroll(self) -> None:
-        self._trigger_render()
 
 
 # ---------------------------------------------------------------------------

@@ -100,7 +100,7 @@ Windows で Python 3.14、PyInstaller 6.20.0、.NET Framework 4.x の C# コン�
 ```powershell
 python -m pip install -r requirements.txt PyInstaller==6.20.0
 python -m unittest discover -s tests -v
-$out = "dist\v1.3.0"
+$out = "dist\v1.3.1"
 New-Item -ItemType Directory -Path $out -Force | Out-Null
 & "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /target:winexe /optimize+ /codepage:65001 /reference:System.Windows.Forms.dll /reference:System.Drawing.dll /win32icon:NaroEditor.ico "/out:$out\NaroEditorUpdater.exe" NaroEditorUpdater.cs
 python -m PyInstaller --distpath $out NaroEditor.spec
@@ -109,9 +109,21 @@ python -m PyInstaller --distpath $out NaroEditor.spec
 
 最後のテストには旧版（v1.2.34）の EXE を指定します。テストは `tmp` 配下に旧版と新版のコピーを作り、設定を隔離して実際のウィンドウを開閉します。旧版からアップデータが引き継ぐ環境を再現し、展開先の変更、起動完了通知、置換後のファイルのハッシュを確認します。
 
+Windows のフォントでプレビューの最終行の描画を確認する場合は、別の PowerShell セッションで次のテストを実行します。
+
+```powershell
+$env:QT_QPA_PLATFORM = "windows"
+python -m unittest discover -s tests -p test_preview.py -v
+```
+
 自動更新には同じ GitHub Release に `NaroEditor.exe` と `NaroEditorUpdater.exe` の両方が必要です。実行ログは `%APPDATA%\NaroEditor\updater.log` に記録されます。起動を確認できなかった場合、旧版は本体と同じフォルダの `.bak` ファイルに残ります。
 
 ## 変更履歴
+
+### v1.3.1
+
+- 全5テーマで、長文の折り返しやルビを含めた表示の高さからスクロール範囲を計算するようにしました。独立ウィンドウとドッキング表示のどちらでも、原稿の末尾までスクロールできます。
+- プレビューの末尾を表示しているときは、追記、倍率変更、ウィンドウのサイズ変更後も末尾を表示します。
 
 ### v1.3.0
 
