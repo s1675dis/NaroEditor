@@ -61,6 +61,8 @@
 
 ### 記法挿入
 
+対象の文字を選択してからショートカットを押してください。未選択時や書き換え禁止のときは本文を変更しません。
+
 | 操作 | ショートカット |
 |---|---|
 | ルビ（なろう / カクヨム） | `Alt+R` |
@@ -100,7 +102,7 @@ Windows で Python 3.14、PyInstaller 6.20.0、.NET Framework 4.x の C# コン�
 ```powershell
 python -m pip install -r requirements.txt PyInstaller==6.20.0
 python -m unittest discover -s tests -v
-$out = "dist\v1.3.1"
+$out = "dist\v1.3.2"
 New-Item -ItemType Directory -Path $out -Force | Out-Null
 & "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /target:winexe /optimize+ /codepage:65001 /reference:System.Windows.Forms.dll /reference:System.Drawing.dll /win32icon:NaroEditor.ico "/out:$out\NaroEditorUpdater.exe" NaroEditorUpdater.cs
 python -m PyInstaller --distpath $out NaroEditor.spec
@@ -119,6 +121,11 @@ python -m unittest discover -s tests -p test_preview.py -v
 自動更新には同じ GitHub Release に `NaroEditor.exe` と `NaroEditorUpdater.exe` の両方が必要です。実行ログは `%APPDATA%\NaroEditor\updater.log` に記録されます。起動を確認できなかった場合、旧版は本体と同じフォルダの `.bak` ファイルに残ります。
 
 ## 変更履歴
+
+### v1.3.2
+
+- 文字を選択せずに「校正」メニューを開くと、次に選択した文字が Alt+R、Alt+E、Alt+/、Alt+. のキー入力で上書きされる問題を修正しました。
+- 「編集」「変換」メニューを閉じた後に、引用符付き貼り付けや大文字・小文字、全角・半角の変換ショートカットが使えなくなる問題も修正しました。
 
 ### v1.3.1
 

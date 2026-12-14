@@ -36,7 +36,7 @@ from PyQt6.QtGui import (
 )
 
 
-APP_VERSION = "1.3.1"
+APP_VERSION = "1.3.2"
 _GITHUB_API_LATEST = "https://api.github.com/repos/s1675dis/NaroEditor/releases/latest"
 
 # アップデータのパス（AppData\Roaming\NaroEditor\NaroEditorUpdater.exe）
@@ -2606,6 +2606,25 @@ class NaroEditor(QMainWindow):
         sep.setStyleSheet(f"color:{C['fg_subtle']}; padding:0 4px;")
         return sep
 
+    @staticmethod
+    def _bind_menu_state(menu: QMenu, update) -> None:
+        """メニュー表示用の有効・無効を、閉じた後のショートカットに持ち越さない。"""
+        previous = {}
+
+        def on_show():
+            for action in menu.actions():
+                if not action.shortcut().isEmpty():
+                    previous[action] = action.isEnabled()
+            update()
+
+        def on_hide():
+            for action, enabled in previous.items():
+                action.setEnabled(enabled)
+            previous.clear()
+
+        menu.aboutToShow.connect(on_show)
+        menu.aboutToHide.connect(on_hide)
+
     def _build_menu(self) -> None:
         mb = self.menuBar()
 
@@ -2643,13 +2662,13 @@ class NaroEditor(QMainWindow):
         conv.addAction("空白 逆インデント", QKeySequence("Shift+Ctrl+U"), self._space_unindent)
         conv.addSeparator()
         self._act_del_nl = conv.addAction("改行削除", QKeySequence("Shift+Ctrl+T"), self._delete_newlines)
-        conv.aboutToShow.connect(self._update_conv_menu)
+        self._bind_menu_state(conv, self._update_conv_menu)
 
         em.addSeparator()
         em.addAction("すべて選択", QKeySequence.StandardKey.SelectAll, self._select_all)
         self._act_ro = em.addAction("書き換え禁止", QKeySequence("Shift+Ctrl+N"), self._toggle_readonly)
         self._act_ro.setCheckable(True)
-        em.aboutToShow.connect(self._update_edit_menu)
+        self._bind_menu_state(em, self._update_edit_menu)
 
         sm = mb.addMenu("検索")
         sm.addAction("検索", QKeySequence.StandardKey.Find, self._show_search)
@@ -2663,7 +2682,7 @@ class NaroEditor(QMainWindow):
         km.addSeparator()
         self._act_bouten_narou = km.addAction("傍点(なろう/カクヨム)", QKeySequence("Alt+/"), self._bouten_narou)
         self._act_bouten_pixiv = km.addAction("傍点(Pixiv)",           QKeySequence("Alt+."), self._bouten_pixiv)
-        km.aboutToShow.connect(self._update_kosei_menu)
+        self._bind_menu_state(km, self._update_kosei_menu)
 
         vm = mb.addMenu("表示")
         vm.addAction("プレビュー", QKeySequence("Ctrl+Shift+P"), self._toggle_preview)
@@ -3947,6 +3966,8 @@ class NaroEditor(QMainWindow):
         if e is None:
             return
         cur = e.textCursor()
+        if not cur.hasSelection():
+            return
         selected = cur.selectedText()
         cur.beginEditBlock()
         cur.insertText(f"|{selected}《》")
@@ -3960,6 +3981,8 @@ class NaroEditor(QMainWindow):
         if e is None:
             return
         cur = e.textCursor()
+        if not cur.hasSelection():
+            return
         selected = cur.selectedText()
         cur.beginEditBlock()
         cur.insertText(f"[[rb:{selected} > ルビ]]")
@@ -4001,19 +4024,21 @@ class NaroEditor(QMainWindow):
     def _update_edit_menu(self) -> None:
         e = self._editor
         has_sel  = e is not None and e.textCursor().hasSelection()
-        has_clip = e is not None and QApplication.clipboard().mimeData().hasText()
-        self._act_undo.setEnabled(e is not None and e.document().isUndoAvailable())
-        self._act_redo.setEnabled(e is not None and e.document().isRedoAvailable())
-        self._act_cut.setEnabled(has_sel)
+        writable = e is not None and not e.isReadOnly()
+        mime = QApplication.clipboard().mimeData()
+        has_clip = writable and mime is not None and mime.hasText()
+        self._act_undo.setEnabled(writable and e.document().isUndoAvailable())
+        self._act_redo.setEnabled(writable and e.document().isRedoAvailable())
+        self._act_cut.setEnabled(writable and has_sel)
         self._act_copy.setEnabled(has_sel)
         self._act_paste.setEnabled(has_clip)
         self._act_qpaste.setEnabled(has_clip)
-        self._act_delete.setEnabled(has_sel)
+        self._act_delete.setEnabled(writable and has_sel)
         if e is not None:
             self._act_ro.setChecked(e.isReadOnly())
 
     def _update_conv_menu(self) -> None:
-        e = self._editor
+        e = self._writable_editor
         has_sel = e is not None and e.textCursor().hasSelection()
         self._act_lower.setEnabled(has_sel)
         self._act_upper.setEnabled(has_sel)
@@ -4022,7 +4047,7 @@ class NaroEditor(QMainWindow):
         self._act_del_nl.setEnabled(e is not None)
 
     def _update_kosei_menu(self) -> None:
-        e = self._editor
+        e = self._writable_editor
         has_sel = e is not None and e.textCursor().hasSelection()
         self._act_ruby_narou.setEnabled(has_sel)
         self._act_ruby_pixiv.setEnabled(has_sel)

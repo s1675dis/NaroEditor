@@ -8,9 +8,10 @@ import tempfile
 import unittest
 from unittest.mock import patch, Mock
 
-os.environ["QT_QPA_PLATFORM"] = "offscreen"
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, APPDATA=home):
     import NaroEditor as n
+from PyQt6.QtTest import QTest
 
 app = n.QApplication.instance() or n.QApplication([])
 app.setQuitOnLastWindowClosed(False)
@@ -38,8 +39,10 @@ class EditorTests(unittest.TestCase):
         paths.start()
         self.addCleanup(paths.stop)
         self.window = n.NaroEditor()
+        self.window.setAttribute(n.Qt.WidgetAttribute.WA_DontShowOnScreen)
         self.window.show()
         app.processEvents()
+        app.setActiveWindow(self.window)
         self.ed = self.window._editor
         self.addCleanup(self.close_window)
 
@@ -48,6 +51,102 @@ class EditorTests(unittest.TestCase):
             self.window.close()
         self.window.deleteLater()
         n.QApplication.sendPostedEvents(None, n.QEvent.Type.DeferredDelete)
+
+    def open_and_close_menu(self, *names):
+        menu = self.window.menuBar()
+        for name in names:
+            menu = next(a.menu() for a in menu.actions() if a.text() == name)
+        menu.setAttribute(n.Qt.WidgetAttribute.WA_DontShowOnScreen)
+        menu.popup(self.window.mapToGlobal(n.QPoint(0, 0)))
+        app.processEvents()
+        enabled = {a.shortcut().toString(): a.isEnabled() for a in menu.actions()}
+        QTest.keyClick(menu, n.Qt.Key.Key_Escape)
+        app.processEvents()
+        self.assertFalse(menu.isVisible())
+        app.setActiveWindow(self.window)
+        self.window._editor.setFocus()
+        return enabled
+
+    def test_alt_shortcuts_after_unselected_menu(self):
+        self.ed.setPlainText("例文")
+        enabled = self.open_and_close_menu("校正")
+        for key, expected in [("r", "|例文《》"), ("e", "[[rb:例文 > ルビ]]"),
+                              ("/", "|例《・》|文《・》"), (".", "[[emphasismark:例文 > ﹅]]")]:
+            with self.subTest(key=key):
+                self.assertFalse(enabled["Alt+" + key.upper()])
+                self.ed.setPlainText("例文")
+                self.ed.selectAll()
+                QTest.keyClick(self.ed, key, n.Qt.KeyboardModifier.AltModifier)
+                self.assertEqual(self.ed.toPlainText(), expected)
+                self.ed.undo()
+                self.assertEqual(self.ed.toPlainText(), "例文")
+
+    def test_alt_shortcuts_without_selection_or_when_read_only(self):
+        self.ed.setPlainText("原稿")
+        self.ed.selectAll()
+        self.assertTrue(self.open_and_close_menu("校正")["Alt+R"])
+        for read_only in (False, True):
+            self.ed.setReadOnly(read_only)
+            for key in "re/.":
+                with self.subTest(read_only=read_only, key=key):
+                    self.ed.setPlainText("原稿")
+                    if read_only:
+                        self.ed.selectAll()
+                    QTest.keyClick(self.ed, key, n.Qt.KeyboardModifier.AltModifier)
+                    self.assertEqual(self.ed.toPlainText(), "原稿")
+
+    def test_menu_state_follows_selection_and_read_only_changes(self):
+        self.ed.setPlainText("例文")
+        self.ed.selectAll()
+        self.ed.setReadOnly(True)
+        self.assertFalse(self.open_and_close_menu("校正")["Alt+R"])
+        self.ed.setReadOnly(False)
+        self.assertTrue(self.open_and_close_menu("校正")["Alt+R"])
+        self.ed.moveCursor(n.QTextCursor.MoveOperation.End)
+        self.assertFalse(self.open_and_close_menu("校正")["Alt+R"])
+        self.ed.selectAll()
+        QTest.keyClick(self.ed, "r", n.Qt.KeyboardModifier.AltModifier)
+        self.assertEqual(self.ed.toPlainText(), "|例文《》")
+        self.assertEqual(self.ed.textCursor().position(), 4)
+
+    def test_alt_shortcuts_across_tabs_and_panes(self):
+        self.ed.setPlainText("元のタブ")
+        self.open_and_close_menu("校正")
+        self.window._new_tab()
+        other = self.window._editor
+        other.setPlainText("右")
+        other.selectAll()
+        QTest.keyClick(other, "r", n.Qt.KeyboardModifier.AltModifier)
+        self.assertEqual(other.toPlainText(), "|右《》")
+        self.window._split_view("V")
+        app.processEvents()
+        self.ed.setFocus()
+        self.ed.selectAll()
+        QTest.keyClick(self.ed, "/", n.Qt.KeyboardModifier.AltModifier)
+        self.assertEqual(self.ed.toPlainText(), "|元《・》|の《・》|タ《・》|ブ《・》")
+        self.assertEqual(other.toPlainText(), "|右《》")
+
+    def test_conversion_shortcuts_after_unselected_menu(self):
+        ctrl = n.Qt.KeyboardModifier.ControlModifier
+        shifted = ctrl | n.Qt.KeyboardModifier.ShiftModifier
+        self.open_and_close_menu("編集", "変換")
+        for key, modifiers, before, expected in [
+            ("l", ctrl, "ABC", "abc"), ("l", shifted, "abc", "ABC"),
+            ("g", ctrl, "Ａ", "A"), ("g", shifted, "A", "Ａ"),
+        ]:
+            with self.subTest(key=key, modifiers=modifiers):
+                self.ed.setPlainText(before)
+                self.ed.selectAll()
+                QTest.keyClick(self.ed, key, modifiers)
+                self.assertEqual(self.ed.toPlainText(), expected)
+
+    def test_quote_paste_after_opening_edit_menu_with_empty_clipboard(self):
+        with patch.object(n.QApplication, "clipboard") as clipboard:
+            clipboard.return_value.mimeData.return_value.hasText.return_value = False
+            self.assertFalse(self.open_and_close_menu("編集")["Ctrl+Q"])
+            clipboard.return_value.text.return_value = "引用"
+            QTest.keyClick(self.ed, "q", n.Qt.KeyboardModifier.ControlModifier)
+            self.assertEqual(self.ed.toPlainText(), "> 引用")
 
     def test_update_cancel_is_final(self):
         self.ed.insertPlainText("未保存")
