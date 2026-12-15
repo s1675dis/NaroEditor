@@ -6,6 +6,7 @@ Kinsoku  : Qt/ICU UAX#14 (WrapAtWordBoundaryOrAnywhere)
 """
 
 import sys
+import codecs
 import math
 import os
 import re
@@ -24,7 +25,7 @@ from PyQt6.QtWidgets import (
     QVBoxLayout, QHBoxLayout, QGridLayout,
     QFileDialog, QMessageBox, QFrame, QTreeView, QTabWidget, QTabBar,
     QTextBrowser, QComboBox, QInputDialog, QMenu,
-    QGraphicsView, QGraphicsScene, QProgressDialog,
+    QGraphicsView, QGraphicsScene, QProgressDialog, QStyle, QStyleOptionViewItem,
 )
 from PyQt6.QtCore import QSaveFile, QIODevice, Qt, QRect, QRectF, QSize, QModelIndex, pyqtSignal, QTimer, QPoint, QEvent, QByteArray, QFileSystemWatcher, QObject, QSizeF, QPointF, QThread
 from PyQt6.QtGui import (
@@ -36,7 +37,10 @@ from PyQt6.QtGui import (
 )
 
 
-APP_VERSION = "1.3.2"
+from folder_counts import FOLDER_ROLE, FolderDelegate, FolderScan, path_key
+
+
+APP_VERSION = "1.4.0"
 _GITHUB_API_LATEST = "https://api.github.com/repos/s1675dis/NaroEditor/releases/latest"
 
 # アップデータのパス（AppData\Roaming\NaroEditor\NaroEditorUpdater.exe）
@@ -206,6 +210,7 @@ QTreeView {{
     show-decoration-selected: 1;
 }}
 QTreeView::item {{ padding: 3px 4px; }}
+QTreeView::indicator:unchecked {{ border: 1px solid {C['fg_dim']}; border-radius: 2px; }}
 QTreeView::item:hover    {{ background: {C['bg_hi']}; }}
 QTreeView::item:selected {{ background: {C['select']}; color: {C['fg']}; }}
 QTreeView::branch {{
@@ -362,13 +367,30 @@ _ENC_MAP = {
 }
 
 
-def detect_encoding(data: bytes) -> str:
-    raw_name = (chardet.detect(data).get("encoding") or "").lower()
+def detect_encoding(data: bytes, *, partial: bool = False) -> str:
+    def decode(enc):
+        # A folder scan may stop its sample in the middle of a multibyte character.
+        if partial:
+            return codecs.getincrementaldecoder(enc)().decode(data, final=False)
+        return data.decode(enc)
+
+    guess = chardet.detect(data)
+    raw_name = (guess.get("encoding") or "").lower()
     candidate = _ENC_MAP.get(raw_name, raw_name)
+    # 短い日本語原稿を低信頼度の欧文コードで読み、文字数を倍にしない。
+    if (guess.get("confidence", 0) < 0.1
+            and candidate not in ("utf-8", "utf-8-sig", "cp932", "shift_jis", "euc_jp", "iso2022_jp")):
+        for enc in ("cp932", "euc_jp"):
+            try:
+                japanese = decode(enc)
+                if re.search(r"[ぁ-んァ-ヶ一-鿿]", japanese) and data.startswith(japanese.encode(enc)):
+                    return enc
+            except UnicodeError:
+                continue
     for enc in ([candidate] if candidate else []) + _ENC_TRY:
         try:
             if enc:
-                data.decode(enc)
+                decode(enc)
                 return enc
         except Exception:
             continue
@@ -1022,6 +1044,15 @@ class FileTreePanel(QWidget):
         self._poll_timer.setInterval(2000)
         self._poll_timer.timeout.connect(self._poll_dirs)
         self._poll_timer.start()
+        self.count_enabled = False
+        self._excluded: set[str] = set()
+        self._setting_checks = False
+        self._check_pressed = False
+        self._count_cache = {}
+        self._count_worker = None
+        self._count_timer = QTimer(self)
+        self._count_timer.setSingleShot(True)
+        self._count_timer.timeout.connect(self._start_count)
         self._build_ui()
         self._load()
 
@@ -1058,7 +1089,12 @@ class FileTreePanel(QWidget):
         self._model = QStandardItemModel()
         self._tree = QTreeView()
         self._tree.setModel(self._model)
+        self._delegate = FolderDelegate(self._tree)
+        self._tree.setItemDelegate(self._delegate)
+        self._model.itemChanged.connect(self._check_changed)
+        self._tree.viewport().installEventFilter(self)
         self._tree.setHeaderHidden(True)
+        self._tree.setUniformRowHeights(True)
         self._tree.setAnimated(True)
         self._tree.setIndentation(16)
         self._tree.expanded.connect(self._on_expand)
@@ -1071,6 +1107,9 @@ class FileTreePanel(QWidget):
 
     def _load(self) -> None:
         cfg = _load_cfg()
+        self.count_enabled = bool(cfg.get("folder_counts", False))
+        self._excluded = {path_key(p) for p in cfg.get("folder_count_excluded", [])}
+        self._delegate.totals = {} if self.count_enabled else None
         for path in cfg.get("project_folders", []):
             if os.path.isdir(path) and path not in self._root_paths:
                 self._root_paths.append(path)
@@ -1079,12 +1118,95 @@ class FileTreePanel(QWidget):
         expanded = set(cfg.get("expanded_paths", []))
         if expanded:
             self._restore_expanded(expanded)
+        self.schedule_count()
 
     def _persist(self) -> None:
         cfg = _load_cfg()
         cfg["project_folders"] = self._root_paths
         cfg["expanded_paths"] = self._expanded_paths()
+        cfg["folder_counts"] = self.count_enabled
+        cfg["folder_count_excluded"] = sorted(self._excluded)
         _save_cfg(cfg)
+
+    def set_count_enabled(self, enabled: bool) -> None:
+        self.count_enabled = enabled
+        self._delegate.totals = {} if enabled else None
+        self._sync_checks()
+        self._persist()
+        self.schedule_count()
+
+    def _set_file_check(self, item, path):
+        if not path.lower().endswith(".txt"):
+            return
+        if self.count_enabled:
+            item.setCheckable(True)
+            checked = path_key(path) not in self._excluded
+            item.setCheckState(Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked)
+        elif item.isCheckable():
+            item.setCheckable(False)
+            item.setData(None, Qt.ItemDataRole.CheckStateRole)
+
+    def _sync_checks(self) -> None:
+        # The same file can appear under more than one registered root.
+        self._setting_checks = True
+        try:
+            stack = [self._model.invisibleRootItem()]
+            while stack:
+                parent = stack.pop()
+                for row in range(parent.rowCount()):
+                    item = parent.child(row)
+                    if item.data(FOLDER_ROLE):
+                        stack.append(item)
+                    else:
+                        self._set_file_check(item, item.data(Qt.ItemDataRole.UserRole))
+        finally:
+            self._setting_checks = False
+        self._tree.viewport().update()
+
+    def _check_changed(self, item) -> None:
+        if self._setting_checks or not self.count_enabled or not item.isCheckable():
+            return
+        key = path_key(item.data(Qt.ItemDataRole.UserRole))
+        if item.checkState() == Qt.CheckState.Checked:
+            self._excluded.discard(key)
+        else:
+            self._excluded.add(key)
+        self._sync_checks()
+        self._persist()
+        self.schedule_count()
+
+    def schedule_count(self) -> None:
+        self._count_timer.stop()
+        if self._count_worker is not None:
+            self._count_worker.requestInterruption()
+        if not self.count_enabled or not self._root_paths:
+            self._count_cache = {}
+            return
+        self._count_timer.start(150)
+
+    def _start_count(self) -> None:
+        if self._count_worker is not None:
+            self._count_timer.start(150)
+            return
+        app = QApplication.instance()
+        worker = FolderScan(self._root_paths, self._excluded, self._count_cache, detect_encoding, app)
+        self._count_worker = worker
+        self.destroyed.connect(worker.cancel)
+        app.aboutToQuit.connect(worker.shutdown)
+        worker.finished.connect(self._count_finished)
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
+
+    def _count_finished(self) -> None:
+        worker = self._count_worker
+        self._count_worker = None
+        if not self.count_enabled or not self._root_paths or self._count_timer.isActive():
+            return
+        self._count_cache = worker.cache
+        self._delegate.totals = worker.totals
+        self._tree.viewport().update()
+        # Also catch external edits in collapsed, unwatched subfolders.
+        self._count_timer.start(10_000)
 
     def _expanded_paths(self) -> list[str]:
         result: list[str] = []
@@ -1129,6 +1251,7 @@ class FileTreePanel(QWidget):
             self._insert_dir(path, self._model.invisibleRootItem())
             self._watcher.addPath(path)
             self._persist()
+            self.schedule_count()
 
     def _remove_folder(self) -> None:
         idxs = self._tree.selectedIndexes()
@@ -1138,11 +1261,7 @@ class FileTreePanel(QWidget):
         while idx.parent().isValid():
             idx = idx.parent()
         item = self._model.itemFromIndex(idx)
-        path = item.data(Qt.ItemDataRole.UserRole)
-        if path in self._root_paths:
-            self._root_paths.remove(path)
-            self._persist()
-        self._model.removeRow(idx.row())
+        self._remove_by_item(item)
 
     @staticmethod
     def _dir_label(name: str, expanded: bool) -> str:
@@ -1151,6 +1270,7 @@ class FileTreePanel(QWidget):
     def _insert_dir(self, path: str, parent: QStandardItem) -> None:
         name = os.path.basename(path) or path
         item = QStandardItem(self._dir_label(name, expanded=False))
+        item.setData(True, FOLDER_ROLE)
         item.setData(path, Qt.ItemDataRole.UserRole)
         item.setEditable(False)
         item.setForeground(QColor(C["accent"]))
@@ -1168,8 +1288,9 @@ class FileTreePanel(QWidget):
     @staticmethod
     def _has_children(path: str) -> bool:
         try:
-            return any(True for _ in os.scandir(path))
-        except PermissionError:
+            with os.scandir(path) as entries:
+                return next(entries, None) is not None
+        except OSError:
             return False
 
     def _on_expand(self, index: QModelIndex) -> None:
@@ -1185,20 +1306,24 @@ class FileTreePanel(QWidget):
         if not child or child.data(Qt.ItemDataRole.UserRole) != "__dummy__":
             return
         item.removeRow(0)
+        self._populate_dir(item, path)
+        if not self._restoring:
+            self._persist()
+
+    def _populate_dir(self, item, path) -> None:
         try:
             for e in sorted(os.scandir(path), key=lambda x: (not x.is_dir(), x.name.lower())):
                 if e.is_dir():
                     self._insert_dir(e.path, item)
                 else:
-                    fi = QStandardItem(f"   {e.name}")
+                    fi = QStandardItem(e.name)
                     fi.setData(e.path, Qt.ItemDataRole.UserRole)
                     fi.setForeground(QColor(C["fg"]))
                     fi.setEditable(False)
+                    self._set_file_check(fi, e.path)
                     item.appendRow(fi)
-        except PermissionError:
+        except OSError:
             pass
-        if not self._restoring:
-            self._persist()
 
     def _on_collapse(self, index: QModelIndex) -> None:
         item = self._model.itemFromIndex(index)
@@ -1212,6 +1337,8 @@ class FileTreePanel(QWidget):
             self._persist()
 
     def _on_click(self, index: QModelIndex) -> None:
+        if self._check_pressed:
+            return
         item = self._model.itemFromIndex(index)
         path = item.data(Qt.ItemDataRole.UserRole)
         if not path or path == "__dummy__":
@@ -1257,6 +1384,7 @@ class FileTreePanel(QWidget):
                 self._on_dir_changed(path)
 
     def _flush_refresh(self) -> None:
+        self.schedule_count()
         paths = list(self._pending_refresh)
         self._pending_refresh.clear()
         for norm_path in paths:
@@ -1277,6 +1405,17 @@ class FileTreePanel(QWidget):
     # Key events
     # ------------------------------------------------------------------
     def eventFilter(self, obj, event) -> bool:
+        if obj is self._tree.viewport() and event.type() == QEvent.Type.MouseButtonPress:
+            self._check_pressed = False
+            index = self._tree.indexAt(event.pos())
+            if index.data(Qt.ItemDataRole.CheckStateRole) is not None:
+                opt = QStyleOptionViewItem()
+                opt.initFrom(self._tree)
+                opt.rect = self._tree.visualRect(index)
+                self._delegate.initStyleOption(opt, index)
+                box = self._tree.style().subElementRect(
+                    QStyle.SubElement.SE_ItemViewItemCheckIndicator, opt, self._tree)
+                self._check_pressed = box.contains(event.pos())
         if obj is self._tree:
             if event.type() == QEvent.Type.KeyPress:
                 if event.key() == Qt.Key.Key_F2:
@@ -1350,6 +1489,7 @@ class FileTreePanel(QWidget):
         idx = self._model.indexFromItem(item)
         self._model.removeRow(idx.row())
         self._persist()
+        self.schedule_count()
 
     def _reload_dir_item(self, item: QStandardItem) -> None:
         path = item.data(Qt.ItemDataRole.UserRole)
@@ -1357,23 +1497,15 @@ class FileTreePanel(QWidget):
             return
         idx = self._model.indexFromItem(item)
         was_expanded = self._tree.isExpanded(idx)
+        expanded = set(self._expanded_paths()) if was_expanded else set()
         item.removeRows(0, item.rowCount())
         if was_expanded:
-            try:
-                for e in sorted(os.scandir(path), key=lambda x: (not x.is_dir(), x.name.lower())):
-                    if e.is_dir():
-                        self._insert_dir(e.path, item)
-                    else:
-                        fi = QStandardItem(f"   {e.name}")
-                        fi.setData(e.path, Qt.ItemDataRole.UserRole)
-                        fi.setForeground(QColor(C["fg"]))
-                        fi.setEditable(False)
-                        item.appendRow(fi)
-            except PermissionError:
-                pass
+            self._populate_dir(item, path)
             self._tree.setExpanded(idx, True)
+            self._restore_expanded(expanded)
         elif self._has_children(path):
             item.appendRow(self._make_dummy_item())
+        self.schedule_count()
 
     def _new_folder(self, parent_path: str, parent_item: QStandardItem) -> None:
         name, ok = QInputDialog.getText(self, "新規フォルダ", "フォルダ名:")
@@ -1425,6 +1557,11 @@ class FileTreePanel(QWidget):
             QMessageBox.critical(self, "エラー", str(e))
             return
         # リネーム成功: 新パスへロック移転 & タブ更新を親に通知
+        old_key, new_key = path_key(path), path_key(new_path)
+        self._excluded = {
+            new_key + p[len(old_key):] if p == old_key or p.startswith(old_key + os.sep) else p
+            for p in self._excluded
+        }
         self.file_renamed.emit(path, new_path)
         parent_qitem = item.parent()
         if parent_qitem:
@@ -2690,6 +2827,10 @@ class NaroEditor(QMainWindow):
         self._dock_action = vm.addAction("プレビューをドッキング", self._toggle_preview_mode)
         self._dock_action.setCheckable(True)
         self._dock_action.setChecked(self._preview_mode == "dock")
+        self._count_action = vm.addAction("フォルダ合計文字数を計算する")
+        self._count_action.setCheckable(True)
+        self._count_action.setChecked(self._file_tree.count_enabled)
+        self._count_action.toggled.connect(self._file_tree.set_count_enabled)
         vm.addSeparator()
         self._act_split_v = vm.addAction("左右に分割",  lambda: self._split_view("V"))
         self._act_split_v.setEnabled(False)
@@ -3256,6 +3397,8 @@ class NaroEditor(QMainWindow):
             QMessageBox.critical(self, "エラー", f"保存できませんでした:\n{exc}")
             return False
         editor.document().setModified(False)
+        if path.lower().endswith(".txt"):
+            self._file_tree.schedule_count()
         return True
 
     def closeEvent(self, event) -> None:
@@ -4135,6 +4278,13 @@ class NaroEditor(QMainWindow):
 <tr><td>傍点（なろう/カクヨム）</td><td><code>Alt+/</code></td><td>選択 → <code>|文《・》|字《・》</code></td></tr>
 <tr><td>傍点（Pixiv）</td><td><code>Alt+.</code></td><td>選択 → <code>[[emphasismark:文字 &gt; ﹅]]</code></td></tr>
 </table>
+
+<h2>フォルダの合計文字数</h2>
+<ul>
+<li>「表示」→「フォルダ合計文字数を計算する」で切り替えます。初期設定はオフです。</li>
+<li>チェックした .txt の保存済み文字数を、サブフォルダも含めて集計します。初めはすべてチェック済みです。</li>
+<li>表示幅が狭いときは万字・億字に丸めます。フォルダ名にマウスを合わせると正確な字数が分かります。</li>
+</ul>
 
 <h2>📑 タブ・ペイン操作</h2>
 <h3>タブ</h3>

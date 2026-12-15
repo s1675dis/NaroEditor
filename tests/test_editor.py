@@ -12,6 +12,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, APPDATA=home):
     import NaroEditor as n
 from PyQt6.QtTest import QTest
+from folder_counts import FolderScan, count_label, path_key
 
 app = n.QApplication.instance() or n.QApplication([])
 app.setQuitOnLastWindowClosed(False)
@@ -51,6 +52,152 @@ class EditorTests(unittest.TestCase):
             self.window.close()
         self.window.deleteLater()
         n.QApplication.sendPostedEvents(None, n.QEvent.Type.DeferredDelete)
+
+    def add_project(self, path):
+        with patch.object(n.QFileDialog, "getExistingDirectory", return_value=str(path)):
+            self.window._file_tree._add_folder()
+
+    def assert_total(self, path, expected):
+        panel = self.window._file_tree
+        key = path_key(str(path))
+        for _ in range(150):
+            QTest.qWait(20)
+            if panel._delegate.totals.get(key) == (expected, False):
+                return
+        self.fail(f"Expected {expected} at {path}, got {panel._delegate.totals}")
+
+    def test_folder_checkbox_toggle_and_persistence(self):
+        project = self.root / "原稿"
+        chapter = project / "第一章"
+        chapter.mkdir(parents=True)
+        novel = chapter / "本編.TXT"
+        novel.write_bytes("あ\r\nい".encode("utf-8-sig"))
+        notes = chapter / "設定.md"
+        notes.write_text("other")
+        (project / "序章.txt").write_bytes(b"abcde")
+        self.add_project(project)
+        panel = self.window._file_tree
+        tree = panel._tree
+        tree.setAnimated(False)
+        toggle = self.window._count_action
+        self.assertEqual(toggle.text(), "フォルダ合計文字数を計算する")
+        self.assertFalse(toggle.isChecked())
+        self.assertFalse(panel._count_timer.isActive())
+        toggle.trigger()
+        self.assert_total(project, 8)
+        self.assert_total(chapter, 3)
+        for directory in (project, chapter):
+            item = panel._find_item_by_path(str(directory))
+            self.assertFalse(item.isCheckable())
+            tree.expand(item.index())
+        app.processEvents()
+        plain = panel._find_item_by_path(str(notes))
+        self.assertFalse(plain.isCheckable())
+        item = panel._find_item_by_path(str(novel))
+        self.assertEqual(item.checkState(), n.Qt.CheckState.Checked)
+        self.assertEqual(item.text(), novel.name)
+        opt = n.QStyleOptionViewItem()
+        opt.initFrom(tree)
+        opt.rect = tree.visualRect(item.index())
+        panel._delegate.initStyleOption(opt, item.index())
+        box = tree.style().subElementRect(n.QStyle.SubElement.SE_ItemViewItemCheckIndicator, opt, tree)
+
+        def filename_pixels():
+            tree.setCurrentIndex(n.QModelIndex())
+            tree.clearFocus()
+            app.processEvents()
+            rect = tree.visualRect(item.index())
+            self.assertEqual(rect.height(), tree.visualRect(plain.index()).height())
+            # Exclude the antialiased edge of the checkbox at fractional DPI.
+            rect.setLeft(box.right() + 3)
+            return tree.viewport().grab(rect).toImage()
+
+        aligned = filename_pixels()
+        QTest.mouseClick(tree.viewport(), n.Qt.MouseButton.LeftButton, pos=box.center())
+        self.assertEqual(item.checkState(), n.Qt.CheckState.Unchecked)
+        self.assertFalse(self.ed.file_path)
+        self.assert_total(project, 5)
+        self.assert_total(chapter, 0)
+        self.assertEqual(filename_pixels(), aligned)
+        QTest.mouseClick(tree.viewport(), n.Qt.MouseButton.LeftButton, pos=box.center() + n.QPoint(30, 0))
+        self.assertEqual(self.ed.file_path, str(novel))
+        toggle.trigger()
+        self.assertIsNone(panel._delegate.totals)
+        self.assertFalse(item.isCheckable())
+        self.assertIsNone(item.data(n.Qt.ItemDataRole.CheckStateRole))
+        self.assertFalse(panel._count_timer.isActive())
+        self.assertEqual(filename_pixels(), aligned)
+        toggle.trigger()
+        self.assertEqual(item.checkState(), n.Qt.CheckState.Unchecked)
+        restored = n.FileTreePanel(parent=self.window)
+        self.assertTrue(restored.count_enabled)
+        self.assertEqual(restored._find_item_by_path(str(novel)).checkState(), n.Qt.CheckState.Unchecked)
+        restored.set_count_enabled(False)
+
+    def test_folder_total_changes_only_on_save(self):
+        project = self.root / "連載"
+        project.mkdir()
+        path = project / "第一話.txt"
+        path.write_text("abc", encoding="utf-8")
+        self.add_project(project)
+        self.window._count_action.trigger()
+        self.assert_total(project, 3)
+        self.window._open_path(str(path))
+        self.ed.insertPlainText("水\n😀")
+        panel = self.window._file_tree
+        panel.schedule_count()
+        QTest.qWait(350)
+        self.assert_total(project, 3)
+        self.window._save_file()
+        self.assert_total(project, self.ed.document().characterCount() - 1)
+        path.write_bytes(b"external")
+        panel._count_timer.start(0)
+        self.assert_total(project, 8)
+
+    def test_folder_scan_encoding_cache_and_exclusions(self):
+        project = self.root / "test"
+        project.mkdir()
+        one = project / "a.txt"
+        one.write_bytes(("原稿" * 5).encode("cp932"))
+        (project / "b.txt").write_bytes("日本語\r\n".encode("utf-16"))
+        (project / "c.txt").write_bytes(b"X" * 65535 + b"\r\nY")
+        def scan(exclude=(), cache=None):
+            worker = FolderScan([str(project)], exclude, cache or {}, n.detect_encoding, None)
+            worker.run()
+            return worker
+        first = scan()
+        key = path_key(str(project))
+        self.assertEqual(first.totals[key], (10 + 4 + 65537, False))
+        with patch("folder_counts._read_count", side_effect=AssertionError("cache miss")):
+            second = scan([path_key(str(one))], first.cache)
+            self.assertEqual(second.totals[key], (4 + 65537, False))
+        with patch("folder_counts._read_count", side_effect=PermissionError):
+            self.assertEqual(scan().totals[key], (0, True))
+
+    def test_folder_count_multibyte_sample_boundary(self):
+        project = self.root / "test"
+        project.mkdir()
+        content = "a" + "あ" * 80000
+        for enc in ("cp932", "utf-8", "euc_jp"):
+            with self.subTest(encoding=enc):
+                (project / "a.txt").write_bytes(content.encode(enc))
+                scan = FolderScan([str(project)], [], {}, n.detect_encoding, None)
+                scan.run()
+                self.assertEqual(scan.totals[path_key(str(project))], (len(content), False))
+
+    def test_folder_label_rounding_and_width(self):
+        metrics = self.window._file_tree._tree.fontMetrics()
+        name = "＋ プロジェクト名が長いフォルダ"
+        for count, compact in [(0, "0字"), (9999, "9999字"), (10000, "1.0万字"),
+                               (12345500, "1234.6万字"), (99999500, "1.0億字"),
+                               (125000000, "1.3億字"), (123450000000, "1234.5億字")]:
+            full = f"{name}  {count}字"
+            width = metrics.horizontalAdvance(full)
+            self.assertEqual(count_label(name, count, False, width, metrics), full)
+            narrow = metrics.horizontalAdvance(compact) + 45
+            label = count_label(name, count, False, narrow, metrics)
+            self.assertTrue(label.endswith(compact), label)
+            self.assertLessEqual(metrics.horizontalAdvance(label), narrow)
 
     def open_and_close_menu(self, *names):
         menu = self.window.menuBar()
