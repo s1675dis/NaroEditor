@@ -66,6 +66,105 @@ class EditorTests(unittest.TestCase):
                 return
         self.fail(f"Expected {expected} at {path}, got {panel._delegate.totals}")
 
+    def test_create_text_appends_extension_once_and_never_overwrites(self):
+        project = self.root / "原稿"
+        project.mkdir()
+        self.add_project(project)
+        panel = self.window._file_tree
+        for name, filename in [("序章", "序章.txt"), ("第1.5話.TXT", "第1.5話.txt")]:
+            with patch.object(n.QInputDialog, "getText", return_value=(name, True)) as prompt:
+                panel._new_text_file(str(project))
+                self.assertEqual(prompt.call_args.kwargs["text"], "新規ファイル")
+            self.assertEqual(self.window._editor.file_path, str(project / filename))
+            self.assertEqual((project / filename).read_bytes(), b"")
+        (project / "序章.txt").write_bytes(b"keep")
+        with patch.object(n.QInputDialog, "getText", return_value=("序章", True)), \
+                patch.object(n.QMessageBox, "warning") as warning:
+            panel._new_text_file(str(project))
+            warning.assert_called_once()
+        self.assertEqual((project / "序章.txt").read_bytes(), b"keep")
+
+    def test_rename_extensionless_during_tree_refresh(self):
+        project = self.root / "原稿"
+        project.mkdir()
+        old = project / "第一話"
+        new = project / "第一話.txt"
+        old.write_bytes(b"draft")
+        self.add_project(project)
+        self.window._open_path(old.as_posix())
+        self.ed.insertPlainText("未保存")
+        panel = self.window._file_tree
+        self.window._count_action.trigger()
+        panel._tree.setAnimated(False)
+        panel._tree.expand(panel._find_item_by_path(str(project)).index())
+        original = panel._find_item_by_path(str(old))
+
+        def refresh(*args, **kwargs):
+            panel._on_dir_changed(str(project))
+            panel._flush_refresh()
+            self.assertIsNot(panel._find_item_by_path(str(old)), original)
+            return new.name, True
+
+        with patch.object(n.QInputDialog, "getText", side_effect=refresh):
+            panel._rename_item(str(old))
+        self.assertFalse(old.exists())
+        self.assertTrue(panel._find_item_by_path(str(new)).isCheckable())
+        self.assertEqual(self.ed.file_path, str(new))
+        self.assertEqual(self.window._active_pane.tabText(0), "● 第一話.txt")
+        self.assertIn(path_key(str(new)), self.window._lock_mgr._handles)
+        self.window._save_file()
+        self.assertEqual(new.read_text(encoding="utf-8"), "未保存draft")
+        self.assertFalse(old.exists())
+
+    def test_individual_counts_are_independent_of_folder_checks(self):
+        project = self.root / "原稿"
+        project.mkdir()
+        text = project / "第一話.TXT"
+        text.write_bytes(b"abc")
+        (project / "memo.md").write_bytes(b"other")
+        self.add_project(project)
+        panel = self.window._file_tree
+        panel._tree.setAnimated(False)
+        panel._tree.expand(panel._find_item_by_path(str(project)).index())
+        toggle = self.window._file_count_action
+        self.assertFalse(toggle.isChecked())
+        self.assertEqual(toggle.text(), "ファイル内の合計文字数をカウントする")
+        toggle.trigger()
+
+        def label(path):
+            item = panel._find_item_by_path(str(path))
+            opt = n.QStyleOptionViewItem()
+            opt.initFrom(panel._tree)
+            opt.rect = n.QRect(0, 0, 400, 24)
+            panel._delegate.initStyleOption(opt, item.index())
+            return opt.text
+
+        def wait_count(expected):
+            for _ in range(120):
+                QTest.qWait(20)
+                if label(text) == f"   第一話.TXT  {expected}字":
+                    return
+            self.fail(label(text))
+
+        wait_count(3)
+        self.assertEqual(label(project), "－ 原稿")
+        self.assertEqual(label(project / "memo.md"), "   memo.md")
+        self.assertFalse(panel._find_item_by_path(str(text)).isCheckable())
+        self.window._count_action.trigger()
+        panel._find_item_by_path(str(text)).setCheckState(n.Qt.CheckState.Unchecked)
+        self.assert_total(project, 0)
+        wait_count(3)
+        self.window._open_path(str(text))
+        self.ed.insertPlainText("abc")
+        self.assertEqual(label(text), "   第一話.TXT  3字")
+        self.window._save_file()
+        wait_count(6)
+        self.assert_total(project, 0)
+        self.assertTrue(n._load_cfg()["file_counts"])
+        toggle.trigger()
+        self.assertEqual(label(text), "   第一話.TXT")
+        self.assertTrue(panel.count_enabled)
+
     def test_folder_checkbox_toggle_and_persistence(self):
         project = self.root / "原稿"
         chapter = project / "第一章"
@@ -417,6 +516,92 @@ class EditorTests(unittest.TestCase):
             self.assertEqual(n._load_cfg()["session_files"], [str(manuscript)])
             self.assertFalse(Path(n._LOCK_PATH).exists())
             self.assertEqual(manuscript.read_text(encoding="utf-8"), "新原稿")
+
+    def test_f5_reloads_all_panes_preserves_selection_and_read_only(self):
+        a, b, c = [self.root / name for name in ("a.txt", "b.txt", "c.txt")]
+        for path in (a, b, c):
+            path.write_bytes(b"before")
+            self.window._open_path(str(path))
+        active = self.window._editor
+        self.window._split_view("V")
+        active.setReadOnly(True)
+        active.selectAll()
+        a.write_bytes("新しい原稿".encode("utf-16"))
+        b.write_bytes(b"middle")
+        c.write_bytes(b"end")
+        self.assertTrue(self.open_and_close_menu("ファイル")["F5"])
+        with patch.object(self.window, "_confirm_reload") as question:
+            QTest.keyClick(active, n.Qt.Key.Key_F5)
+            question.assert_not_called()
+        self.assertEqual(self.ed.toPlainText(), "新しい原稿")
+        self.assertEqual(self.ed.file_encoding, "utf-16")
+        self.assertEqual(self.window._panes[0].widget(1).toPlainText(), "middle")
+        self.assertIs(self.window._editor, active)
+        self.assertTrue(active.isReadOnly())
+        self.assertEqual(active.textCursor().selectedText(), "end")
+        self.assertEqual(self.window._char_lbl.text(), "文字数: 3")
+
+    def test_reload_cancel_then_discard_and_save(self):
+        a, b = self.root / "a.txt", self.root / "b.txt"
+        for path in (a, b):
+            path.write_bytes(b"original")
+            self.window._open_path(str(path))
+            self.window._editor.insertPlainText("new ")
+        second = self.window._editor
+        a.write_bytes(b"external")
+        for first in (Button.Save, Button.Discard):
+            with patch.object(self.window, "_confirm_reload", side_effect=[first, Button.Cancel]):
+                self.window._reload_all()
+            self.assertEqual(a.read_bytes(), b"external")
+            for ed in (self.ed, second):
+                self.assertTrue(ed.document().isModified())
+                self.assertEqual(ed.toPlainText(), "new original")
+        with patch.object(self.window, "_confirm_reload", side_effect=[Button.Discard, Button.Save]):
+            self.window._reload_all()
+        self.assertEqual(self.ed.toPlainText(), "external")
+        self.assertEqual(b.read_bytes(), b"new original")
+        self.assertEqual(second.toPlainText(), "new original")
+        self.assertFalse(self.ed.document().isModified())
+        self.assertFalse(second.document().isModified())
+
+    def test_reload_untitled_save_as_cancel_save_and_discard(self):
+        self.ed.insertPlainText("draft")
+        path = self.root / "first.txt"
+        with patch.object(self.window, "_confirm_reload", return_value=Button.Save), \
+                patch.object(n.QFileDialog, "getSaveFileName", return_value=("", "")):
+            self.window._reload_all()
+        self.assertEqual(self.ed.toPlainText(), "draft")
+        self.assertTrue(self.ed.document().isModified())
+        self.window._new_tab()
+        active = self.window._editor
+        active.insertPlainText("discard this")
+        with patch.object(self.window, "_confirm_reload", side_effect=[Button.Save, Button.Discard]), \
+                patch.object(n.QFileDialog, "getSaveFileName", return_value=(str(path), "")):
+            self.window._reload_all()
+        self.assertEqual(path.read_bytes(), b"draft")
+        self.assertEqual(self.window._active_pane.tabText(0), "first.txt")
+        self.assertIs(self.window._editor, active)
+        self.assertEqual(active.toPlainText(), "")
+        self.assertFalse(active.document().isModified())
+
+    def test_reload_failure_never_discards_other_drafts(self):
+        for name in ("a.txt", "b.txt"):
+            path = self.root / name
+            path.write_bytes(b"original")
+            self.window._open_path(str(path))
+            self.window._editor.insertPlainText("edit ")
+        with patch.object(self.window, "_confirm_reload", side_effect=[Button.Discard, Button.Save]), \
+                patch.object(self.window, "_write", return_value=False):
+            self.window._reload_all()
+        self.assertEqual(self.ed.toPlainText(), "edit original")
+        with patch.object(self.window, "_confirm_reload", return_value=Button.Discard), \
+                patch.object(n.QMessageBox, "critical") as error, \
+                patch.object(self.window, "_read_file", side_effect=[("original", "utf-8"), PermissionError()]):
+            self.window._reload_all()
+            error.assert_called_once()
+        for ed in (self.ed, self.window._editor):
+            self.assertEqual(ed.toPlainText(), "edit original")
+            self.assertTrue(ed.document().isModified())
 
     def test_save_failure_preserves_file_path_and_lock(self):
         path = self.root / "原稿.txt"

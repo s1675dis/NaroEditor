@@ -47,7 +47,7 @@ def _read_count(path, detect_encoding, cancelled):
 class FolderScan(QThread):
     """One scan at a time. Never access the live Qt model from this thread."""
 
-    def __init__(self, roots, excluded, cache, detect_encoding, parent):
+    def __init__(self, roots, excluded, cache, detect_encoding, parent, *, count_files=False):
         super().__init__(parent)
         self.roots = tuple(roots)
         self.excluded = frozenset(excluded)
@@ -55,6 +55,7 @@ class FolderScan(QThread):
         self._detect_encoding = detect_encoding
         self.cache = {}
         self.totals = {}
+        self.files = {} if count_files else None
 
     @pyqtSlot()
     def cancel(self):
@@ -82,6 +83,7 @@ class FolderScan(QThread):
                 for entry in entries:
                     if self.isInterruptionRequested():
                         return 0, True
+                    included = True
                     try:
                         if entry.is_dir(follow_symlinks=False):
                             # Don't recurse into Windows junctions or symbolic links.
@@ -93,8 +95,11 @@ class FolderScan(QThread):
                             incomplete |= partial
                         elif entry.name.lower().endswith(".txt") and entry.is_file(follow_symlinks=False):
                             file_key = path_key(entry.path)
-                            if file_key in self.excluded:
+                            included = file_key not in self.excluded
+                            if not included and self.files is None:
                                 continue
+                            if self.files is not None:
+                                self.files[file_key] = (0, True)
                             info = entry.stat(follow_symlinks=False)
                             stamp = (info.st_mtime_ns, info.st_size)
                             cached = self._previous.get(file_key)
@@ -104,9 +109,12 @@ class FolderScan(QThread):
                                 count = _read_count(entry.path, self._detect_encoding,
                                                     self.isInterruptionRequested)
                             self.cache[file_key] = (stamp, count)
-                            total += count
+                            if self.files is not None:
+                                self.files[file_key] = (count, False)
+                            if included:
+                                total += count
                     except (OSError, UnicodeError, LookupError):
-                        incomplete = True
+                        incomplete |= included
         except OSError:
             incomplete = True
         self.totals[key] = total, incomplete
@@ -114,7 +122,7 @@ class FolderScan(QThread):
 
 
 def count_label(name, count, incomplete, width, metrics):
-    """Prefer all digits. Shorten the number before eliding the folder name."""
+    """Prefer all digits. Shorten the number before eliding the name."""
     marker = "※" if incomplete else ""
     suffix = f"{count}字{marker}"
     if metrics.horizontalAdvance(f"{name}  {suffix}") <= width:
@@ -132,6 +140,7 @@ class FolderDelegate(QStyledItemDelegate):
     """Format at paint time, using the space left after the tree indentation."""
 
     totals = None  # None while the feature is disabled
+    files = None
 
     def paint(self, painter, option, index):
         if index.data(Qt.ItemDataRole.CheckStateRole) is None:
@@ -156,7 +165,8 @@ class FolderDelegate(QStyledItemDelegate):
     def initStyleOption(self, option, index):
         super().initStyleOption(option, index)
         style = self.parent().style()
-        if not index.data(FOLDER_ROLE):
+        folder = index.data(FOLDER_ROLE)
+        if not folder:
             # Keep the original three-space file indent. Put the checkbox in
             # the existing gutter instead of shifting the filename to the right.
             option.text = "   " + option.text
@@ -168,28 +178,36 @@ class FolderDelegate(QStyledItemDelegate):
                 checked = style.subElementRect(element, option, self.parent()).left()
                 shift = original + option.fontMetrics.horizontalAdvance("   ") - checked
                 option.rect.adjust(shift, 0, 0, 0)
-            return
-        if self.totals is None or not option.rect.isValid():
+        counts = self.totals if folder else self.files
+        if counts is None or not option.rect.isValid():
             return
         key = path_key(index.data(Qt.ItemDataRole.UserRole))
-        if key not in self.totals:
-            option.text += "  …"
+        if key not in counts:
+            if folder or key.endswith(".txt"):
+                option.text += "  …"
+            return
+        if not folder and counts[key][1]:
+            option.text += "  ※"
             return
         rect = style.subElementRect(QStyle.SubElement.SE_ItemViewItemText, option, self.parent())
         padding = style.pixelMetric(QStyle.PixelMetric.PM_FocusFrameHMargin, option) + 1
-        option.text = count_label(option.text, *self.totals[key],
+        option.text = count_label(option.text, *counts[key],
                                   rect.width() - 2 * padding, option.fontMetrics)
 
     def helpEvent(self, event, view, option, index):
-        if (event.type() == QEvent.Type.ToolTip and self.totals is not None
-                and index.data(FOLDER_ROLE)):
+        folder = index.data(FOLDER_ROLE)
+        counts = self.totals if folder else self.files
+        if event.type() == QEvent.Type.ToolTip and counts is not None:
             path = index.data(Qt.ItemDataRole.UserRole)
-            result = self.totals.get(path_key(path))
+            result = counts.get(path_key(path)) if path else None
             if result is not None:
                 count, incomplete = result
                 message = f"{path}\n{count}字"
                 if incomplete:
-                    message += "\n※ 読み取れなかった項目を除いた合計です。"
+                    if folder:
+                        message += "\n※ 読み取れなかった項目を除いた合計です。"
+                    else:
+                        message = f"{path}\n※ ファイルを読み取れませんでした。"
                 QToolTip.showText(event.globalPos(), message, view)
                 return True
         return super().helpEvent(event, view, option, index)

@@ -40,7 +40,7 @@ from PyQt6.QtGui import (
 from folder_counts import FOLDER_ROLE, FolderDelegate, FolderScan, path_key
 
 
-APP_VERSION = "1.4.0"
+APP_VERSION = "1.5.0"
 _GITHUB_API_LATEST = "https://api.github.com/repos/s1675dis/NaroEditor/releases/latest"
 
 # アップデータのパス（AppData\Roaming\NaroEditor\NaroEditorUpdater.exe）
@@ -1045,6 +1045,7 @@ class FileTreePanel(QWidget):
         self._poll_timer.timeout.connect(self._poll_dirs)
         self._poll_timer.start()
         self.count_enabled = False
+        self.file_count_enabled = False
         self._excluded: set[str] = set()
         self._setting_checks = False
         self._check_pressed = False
@@ -1108,8 +1109,10 @@ class FileTreePanel(QWidget):
     def _load(self) -> None:
         cfg = _load_cfg()
         self.count_enabled = bool(cfg.get("folder_counts", False))
+        self.file_count_enabled = bool(cfg.get("file_counts", False))
         self._excluded = {path_key(p) for p in cfg.get("folder_count_excluded", [])}
         self._delegate.totals = {} if self.count_enabled else None
+        self._delegate.files = {} if self.file_count_enabled else None
         for path in cfg.get("project_folders", []):
             if os.path.isdir(path) and path not in self._root_paths:
                 self._root_paths.append(path)
@@ -1125,6 +1128,7 @@ class FileTreePanel(QWidget):
         cfg["project_folders"] = self._root_paths
         cfg["expanded_paths"] = self._expanded_paths()
         cfg["folder_counts"] = self.count_enabled
+        cfg["file_counts"] = self.file_count_enabled
         cfg["folder_count_excluded"] = sorted(self._excluded)
         _save_cfg(cfg)
 
@@ -1132,6 +1136,13 @@ class FileTreePanel(QWidget):
         self.count_enabled = enabled
         self._delegate.totals = {} if enabled else None
         self._sync_checks()
+        self._persist()
+        self.schedule_count()
+
+    def set_file_count_enabled(self, enabled: bool) -> None:
+        self.file_count_enabled = enabled
+        self._delegate.files = {} if enabled else None
+        self._tree.viewport().update()
         self._persist()
         self.schedule_count()
 
@@ -1179,7 +1190,7 @@ class FileTreePanel(QWidget):
         self._count_timer.stop()
         if self._count_worker is not None:
             self._count_worker.requestInterruption()
-        if not self.count_enabled or not self._root_paths:
+        if not (self.count_enabled or self.file_count_enabled) or not self._root_paths:
             self._count_cache = {}
             return
         self._count_timer.start(150)
@@ -1189,7 +1200,8 @@ class FileTreePanel(QWidget):
             self._count_timer.start(150)
             return
         app = QApplication.instance()
-        worker = FolderScan(self._root_paths, self._excluded, self._count_cache, detect_encoding, app)
+        worker = FolderScan(self._root_paths, self._excluded, self._count_cache, detect_encoding, app,
+                            count_files=self.file_count_enabled)
         self._count_worker = worker
         self.destroyed.connect(worker.cancel)
         app.aboutToQuit.connect(worker.shutdown)
@@ -1200,10 +1212,11 @@ class FileTreePanel(QWidget):
     def _count_finished(self) -> None:
         worker = self._count_worker
         self._count_worker = None
-        if not self.count_enabled or not self._root_paths or self._count_timer.isActive():
+        if not (self.count_enabled or self.file_count_enabled) or not self._root_paths or self._count_timer.isActive():
             return
         self._count_cache = worker.cache
-        self._delegate.totals = worker.totals
+        self._delegate.totals = worker.totals if self.count_enabled else None
+        self._delegate.files = worker.files
         self._tree.viewport().update()
         # Also catch external edits in collapsed, unwatched subfolders.
         self._count_timer.start(10_000)
@@ -1424,7 +1437,7 @@ class FileTreePanel(QWidget):
                         item = self._model.itemFromIndex(idxs[0])
                         path = item.data(Qt.ItemDataRole.UserRole) if item else None
                         if path and path != "__dummy__" and not self._is_root_item(item):
-                            self._rename_item(path, item)
+                            self._rename_item(path)
                             return True
         return super().eventFilter(obj, event)
 
@@ -1462,16 +1475,16 @@ class FileTreePanel(QWidget):
         if is_dir:
             menu.addSeparator()
             act_nf = menu.addAction("新規フォルダを作成")
-            act_nf.triggered.connect(lambda _=False, p=path, i=item: self._new_folder(p, i))
+            act_nf.triggered.connect(lambda: self._new_folder(path))
             act_nt = menu.addAction("新規テキストファイルを作成")
-            act_nt.triggered.connect(lambda _=False, p=path, i=item: self._new_text_file(p, i))
+            act_nt.triggered.connect(lambda: self._new_text_file(path))
 
         if path and not is_root:
             menu.addSeparator()
             act_rn = menu.addAction("名前を変更")
-            act_rn.triggered.connect(lambda _=False, p=path, i=item: self._rename_item(p, i))
+            act_rn.triggered.connect(lambda: self._rename_item(path))
             act_del = menu.addAction("削除")
-            act_del.triggered.connect(lambda _=False, p=path, i=item: self._delete_item(p, i))
+            act_del.triggered.connect(lambda: self._delete_item(path))
 
         if path:
             menu.addSeparator()
@@ -1507,7 +1520,15 @@ class FileTreePanel(QWidget):
             item.appendRow(self._make_dummy_item())
         self.schedule_count()
 
-    def _new_folder(self, parent_path: str, parent_item: QStandardItem) -> None:
+    def _refresh_after_change(self, parent_path: str) -> None:
+        # メニューや入力ダイアログの表示中にも監視処理が行を作り直す。
+        # 操作前の QStandardItem は破棄されていることがあるので、パスで引き直す。
+        parent = self._find_item_by_path(parent_path)
+        if parent is not None:
+            self._reload_dir_item(parent)
+        self._persist()
+
+    def _new_folder(self, parent_path: str) -> None:
         name, ok = QInputDialog.getText(self, "新規フォルダ", "フォルダ名:")
         if not ok or not name.strip():
             return
@@ -1517,28 +1538,33 @@ class FileTreePanel(QWidget):
         except OSError as e:
             QMessageBox.critical(self, "エラー", str(e))
             return
-        self._reload_dir_item(parent_item)
-        self._persist()
+        self._refresh_after_change(parent_path)
 
-    def _new_text_file(self, parent_path: str, parent_item: QStandardItem) -> None:
-        name, ok = QInputDialog.getText(self, "新規テキストファイル", "ファイル名:", text="新規ファイル.txt")
+    def _new_text_file(self, parent_path: str) -> None:
+        name, ok = QInputDialog.getText(
+            self, "新規テキストファイル", "ファイル名（.txt は自動で付きます）", text="新規ファイル")
         if not ok or not name.strip():
             return
-        new_path = os.path.join(parent_path, name.strip())
-        if os.path.exists(new_path):
+        stem = name.strip()
+        if stem.lower().endswith(".txt"):
+            stem = stem[:-4].rstrip()
+        if not stem or stem in (".", "..") or any(c in stem for c in '/\\:*?"<>|'):
+            QMessageBox.warning(self, "警告", "有効なファイル名を入力してください。")
+            return
+        new_path = os.path.join(parent_path, stem + ".txt")
+        try:
+            with open(new_path, "x", encoding="utf-8"):
+                pass
+        except FileExistsError:
             QMessageBox.warning(self, "警告", "同名のファイルが既に存在します。")
             return
-        try:
-            with open(new_path, "w", encoding="utf-8"):
-                pass
         except OSError as e:
             QMessageBox.critical(self, "エラー", str(e))
             return
-        self._reload_dir_item(parent_item)
-        self._persist()
+        self._refresh_after_change(parent_path)
         self.file_opened.emit(new_path)
 
-    def _rename_item(self, path: str, item: QStandardItem) -> None:
+    def _rename_item(self, path: str) -> None:
         old_name = os.path.basename(path)
         new_name, ok = QInputDialog.getText(self, "名前を変更", "新しい名前:", text=old_name)
         if not ok or not new_name.strip() or new_name.strip() == old_name:
@@ -1563,12 +1589,9 @@ class FileTreePanel(QWidget):
             for p in self._excluded
         }
         self.file_renamed.emit(path, new_path)
-        parent_qitem = item.parent()
-        if parent_qitem:
-            self._reload_dir_item(parent_qitem)
-        self._persist()
+        self._refresh_after_change(os.path.dirname(path))
 
-    def _delete_item(self, path: str, item: QStandardItem) -> None:
+    def _delete_item(self, path: str) -> None:
         name = os.path.basename(path)
         kind = "フォルダ" if os.path.isdir(path) else "ファイル"
         ans = QMessageBox.question(
@@ -1586,10 +1609,7 @@ class FileTreePanel(QWidget):
         except OSError as e:
             QMessageBox.critical(self, "エラー", str(e))
             return
-        parent_qitem = item.parent()
-        if parent_qitem:
-            self._reload_dir_item(parent_qitem)
-        self._persist()
+        self._refresh_after_change(os.path.dirname(path))
 
 
 # ---------------------------------------------------------------------------
@@ -2770,6 +2790,7 @@ class NaroEditor(QMainWindow):
         fm.addAction("開く",             QKeySequence.StandardKey.Open,       self._open_file)
         fm.addAction("保存",             QKeySequence.StandardKey.Save,       self._save_file)
         fm.addAction("名前を付けて保存", QKeySequence("Ctrl+Shift+S"),        self._save_as)
+        fm.addAction("最新データをリロードする", QKeySequence("F5"),         self._reload_all)
         fm.addAction("タブを閉じる",     QKeySequence("Ctrl+W"),              self._close_current_tab)
         fm.addSeparator()
         fm.addAction("終了", self.close)
@@ -2831,6 +2852,10 @@ class NaroEditor(QMainWindow):
         self._count_action.setCheckable(True)
         self._count_action.setChecked(self._file_tree.count_enabled)
         self._count_action.toggled.connect(self._file_tree.set_count_enabled)
+        self._file_count_action = vm.addAction("ファイル内の合計文字数をカウントする")
+        self._file_count_action.setCheckable(True)
+        self._file_count_action.setChecked(self._file_tree.file_count_enabled)
+        self._file_count_action.toggled.connect(self._file_tree.set_file_count_enabled)
         vm.addSeparator()
         self._act_split_v = vm.addAction("左右に分割",  lambda: self._split_view("V"))
         self._act_split_v.setEnabled(False)
@@ -3288,10 +3313,18 @@ class NaroEditor(QMainWindow):
         for pane in self._panes:
             for i in range(pane.count()):
                 ed = pane.widget(i)
-                if isinstance(ed, CodeEditor) and ed.file_path == old_path:
+                if isinstance(ed, CodeEditor) and ed.file_path and path_key(ed.file_path) == path_key(old_path):
                     ed.file_path = new_path
                     pane.setTabText(i, self._tab_title(ed))
         self._update_window_title()
+        self._force_preview_update()
+
+    @staticmethod
+    def _read_file(path: str) -> tuple[str, str]:
+        with open(path, "rb") as f:
+            data = f.read()
+        encoding = detect_encoding(data)
+        return data.decode(encoding), encoding
 
     def _open_path(self, path: str) -> None:
         # Switch to already-open tab in any pane
@@ -3324,10 +3357,8 @@ class NaroEditor(QMainWindow):
             )
 
         try:
-            with open(path, "rb") as f:
-                data = f.read()
-            enc = detect_encoding(data)
-            ed.setPlainText(data.decode(enc))
+            text, enc = self._read_file(path)
+            ed.setPlainText(text)
             ed.document().setModified(False)
             ed.file_path = path
             ed.file_encoding = enc
@@ -3351,29 +3382,113 @@ class NaroEditor(QMainWindow):
         else:
             self._save_as()
 
-    def _save_as(self) -> None:
-        cur = self._editor
-        if cur is None:
-            return
+    def _choose_save_path(self) -> str:
         path, _ = QFileDialog.getSaveFileName(
             self, "名前を付けて保存", "",
             "テキストファイル (*.txt);;すべてのファイル (*.*)",
         )
-        if not path:
-            return
+        return path
+
+    def _save_as(self) -> None:
+        cur = self._editor
+        if cur is not None and (path := self._choose_save_path()):
+            self._save_editor_as(cur, path)
+
+    def _save_editor_as(self, cur: CodeEditor, path: str) -> bool:
         if not self._write(cur, path, "utf-8"):
-            return
+            return False
         old_path = cur.file_path
         cur.file_path = path
         cur.file_encoding = "utf-8"
         if old_path:
             self._lock_mgr.unlock(old_path)
         self._lock_mgr.lock(path)
-        idx = self._active_pane.currentIndex()
-        self._active_pane.setTabText(idx, self._tab_title(cur))
+        self._on_mod_changed(cur, False)
+        self._update_status()
+        self._force_preview_update()
+        return True
+
+    def _confirm_reload(self, ed: CodeEditor, index: int) -> QMessageBox.StandardButton:
+        buttons = QMessageBox.StandardButton
+        name = ed.file_path or f"新規ファイル（{index} 番目のタブ）"
+        discard = ("保存済みの内容に戻ります。" if ed.file_path else
+                   "保存先がないため、このタブは空になります。")
+        box = QMessageBox(QMessageBox.Icon.Question, "最新データをリロードする",
+                          f"「{name}」の変更を保存してからリロードしますか？",
+                          buttons.Save | buttons.Discard | buttons.Cancel, self)
+        box.setInformativeText(f"変更を破棄すると、{discard}")
+        box.button(buttons.Save).setText("保存")
+        box.button(buttons.Discard).setText("変更を破棄")
+        box.button(buttons.Cancel).setText("キャンセル")
+        box.setDefaultButton(buttons.Cancel)
+        return buttons(box.exec())
+
+    def _reload_all(self) -> None:
+        editors = [pane.widget(i) for pane in self._panes for i in range(pane.count())
+                   if isinstance(pane.widget(i), CodeEditor)]
+        # 全タブの確認と保存先の選択が終わるまでは、保存も破棄もしない。
+        saves = {}
+        occupied = {path_key(ed.file_path) for ed in editors if ed.file_path}
+        buttons = QMessageBox.StandardButton
+        for index, ed in enumerate(editors, 1):
+            if not ed.document().isModified():
+                continue
+            answer = self._confirm_reload(ed, index)
+            if answer == buttons.Discard:
+                continue
+            if answer != buttons.Save:
+                return
+            path = ed.file_path or self._choose_save_path()
+            if not path:
+                return
+            if (not ed.file_path and path_key(path) in occupied) or any(
+                    path_key(path) == path_key(target) for target in saves.values()):
+                QMessageBox.warning(self, "保存できません", "別のタブと同じ保存先は選択できません。")
+                return
+            occupied.add(path_key(path))
+            saves[ed] = path
+
+        for ed, path in saves.items():
+            if ed.file_path:
+                if not self._write(ed, path):
+                    return
+            elif not self._save_editor_as(ed, path):
+                return
+
+        # 読み込みに失敗した場合も、破棄を選んだタブを含め編集内容を残す。
+        loaded = {}
+        for ed in editors:
+            if not ed.file_path:
+                if ed.document().isModified():
+                    loaded[ed] = ("", "utf-8")
+                continue
+            try:
+                loaded[ed] = self._read_file(ed.file_path)
+            except (OSError, UnicodeError, LookupError) as exc:
+                QMessageBox.critical(self, "リロードできません",
+                                     f"{ed.file_path}\n{exc}\nタブの内容は変更していません。")
+                return
+
+        for ed, (text, encoding) in loaded.items():
+            cursor = ed.textCursor()
+            anchor, position = cursor.anchor(), cursor.position()
+            top, left = ed.verticalScrollBar().value(), ed.horizontalScrollBar().value()
+            ed.file_encoding = encoding
+            ed.setPlainText(text)
+            ed.document().setModified(False)
+            end = ed.document().characterCount() - 1
+            cursor = ed.textCursor()
+            cursor.setPosition(min(anchor, end))
+            cursor.setPosition(min(position, end), QTextCursor.MoveMode.KeepAnchor)
+            ed.setTextCursor(cursor)
+            ed.verticalScrollBar().setValue(top)
+            ed.horizontalScrollBar().setValue(left)
+        if self._editor is not None and self._search_dialog is not None:
+            self._search_dialog.set_editor(self._editor)
         self._update_window_title()
         self._update_status()
         self._force_preview_update()
+        self._file_tree.schedule_count()
 
     def _write(self, editor: CodeEditor, path: str, encoding: str | None = None) -> bool:
         try:
@@ -4234,8 +4349,11 @@ class NaroEditor(QMainWindow):
 <tr><td>ファイルを開く</td><td><code>Ctrl+O</code></td></tr>
 <tr><td>上書き保存</td><td><code>Ctrl+S</code></td></tr>
 <tr><td>名前を付けて保存</td><td><code>Ctrl+Shift+S</code></td></tr>
+<tr><td>最新データをリロードする（全タブ）</td><td><code>F5</code></td></tr>
 <tr><td>タブを閉じる</td><td><code>Ctrl+W</code></td></tr>
 </table>
+<p>F5 で分割表示を含む全タブを読み込み直します。未保存の変更はタブごとに保存・破棄・キャンセルを選べます。
+一度も保存していないタブで破棄を選ぶと、そのタブは空になります。</p>
 
 <h2>✏️ 編集操作</h2>
 <table><tr><th>操作</th><th>ショートカット</th></tr>
@@ -4279,11 +4397,13 @@ class NaroEditor(QMainWindow):
 <tr><td>傍点（Pixiv）</td><td><code>Alt+.</code></td><td>選択 → <code>[[emphasismark:文字 &gt; ﹅]]</code></td></tr>
 </table>
 
-<h2>フォルダの合計文字数</h2>
+<h2>プロジェクトツリー</h2>
 <ul>
+<li>フォルダを右クリックして新規テキストファイルを作成すると、入力した名前に .txt が付きます。</li>
+<li>「表示」→「ファイル内の合計文字数をカウントする」で、各 .txt ファイル名の後ろに保存済みの字数を表示します。フォルダ集計のチェックを外したファイルにも表示します。</li>
 <li>「表示」→「フォルダ合計文字数を計算する」で切り替えます。初期設定はオフです。</li>
 <li>チェックした .txt の保存済み文字数を、サブフォルダも含めて集計します。初めはすべてチェック済みです。</li>
-<li>表示幅が狭いときは万字・億字に丸めます。フォルダ名にマウスを合わせると正確な字数が分かります。</li>
+<li>表示幅が狭いときは万字・億字に丸めます。名前にマウスを合わせると正確な字数が分かります。</li>
 </ul>
 
 <h2>📑 タブ・ペイン操作</h2>
