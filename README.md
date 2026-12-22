@@ -95,11 +95,14 @@
 | [VOICEVOX](https://voicevox.hiroshiba.jp/) | 50021 | NaroEditor で話者とスタイルを選択 |
 | [棒読みちゃん](https://chi.usamimi.info/Program/Application/BouyomiChan/) | 50001 | Socket 連携を有効にし、棒読みちゃん側で声を設定 |
 
-対象は読み上げ画面を開いた時点のアクティブなタブの全文です。未保存の内容も含みます。原稿は変更しません。編集後の本文や別のタブを読むときは、停止してから再度メニューを開いてください。
+「送信する本文」は、選択中のタブの未保存の編集も含めて自動更新します。分割表示では最後に操作したペインのタブが対象です。別のタブに切り替えると再生を停止します。新しいタブを読むには「読み上げ開始」を押してください。
 
 - `|鈴木《さとう》`、`｜鈴木《さとう》`、`鈴木《さとう》`、`[[rb:鈴木 > さとう]]` はいずれも「さとう」と送ります。傍点は本文を残します。
 - 本文は「読み上げ開始」を押した後、同じ PC の指定アプリに短く区切って送信します。棒読みちゃんで長文が省略される場合は、アプリ側の文字数制限などを確認してください。
-- AivisSpeech・VOICEVOX は「停止」で音声と次の合成を止めます。棒読みちゃんの「送信停止」は未送信分を止めます。送信済みの音声は棒読みちゃん側で停止してください。
+- 読み上げ中の行は背景色と行番号で示します。「前の行」「次の行」は原稿の改行を基準に、空行を飛ばして移動します。画面上の折り返しや長文の分割は行数に含みません。
+- 「一時停止」を押すと「再開」に切り替わります。一時停止中に前後の行へ移動すると、その行の先頭から再開します。「停止」すると、次回は最初の行から読み上げます。
+- すでに発声中の部分はそのまま読み、これから読む部分には編集結果を反映します。先読みした音声も、読みが変われば作り直します。
+- 棒読みちゃんの一時停止・再開・スキップはアプリ全体に作用します。ほかのアプリからも同時に読み上げを依頼している場合はご注意ください。
 - 「読み上げ用テキストをコピー」で、他のアプリにも変換後の全文を貼り付けられます。
 
 ### プロジェクトツリー
@@ -143,7 +146,7 @@ Windows で Python 3.14、PyInstaller 6.20.0、.NET Framework 4.x の C# コン�
 ```powershell
 python -m pip install -r requirements.txt PyInstaller==6.20.0
 python -m unittest discover -s tests -v
-$out = "dist\v1.6.0"
+$out = "dist\v1.7.0"
 New-Item -ItemType Directory -Path $out -Force | Out-Null
 & "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /target:winexe /optimize+ /codepage:65001 /reference:System.Windows.Forms.dll /reference:System.Drawing.dll /win32icon:NaroEditor.ico "/out:$out\NaroEditorUpdater.exe" NaroEditorUpdater.cs
 python -m PyInstaller --distpath $out NaroEditor.spec
@@ -162,6 +165,11 @@ python -m unittest discover -s tests -p test_preview.py -v
 自動更新には同じ GitHub Release に `NaroEditor.exe` と `NaroEditorUpdater.exe` の両方が必要です。実行ログは `%APPDATA%\NaroEditor\updater.log` に記録されます。起動を確認できなかった場合、旧版は本体と同じフォルダの `.bak` ファイルに残ります。
 
 ## 変更履歴
+
+### v1.7.0
+
+- 読み上げ画面の「送信する本文」が、タブの切り替えや本文の編集に追従するようになりました。
+- 読み上げ中の行の強調表示、前後の行への移動、一時停止と再開を追加しました。
 
 ### v1.6.0
 

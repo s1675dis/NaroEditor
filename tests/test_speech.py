@@ -12,7 +12,7 @@ import sys
 import tempfile
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
 import wave
 
@@ -54,7 +54,7 @@ class LocalEngine(BaseHTTPRequestHandler):
             fp = io.BytesIO()
             with wave.open(fp, "wb") as out:
                 out.setparams((1, 2, 24000, 0, "NONE", ""))
-                out.writeframes(bytes(9600))  # 無音
+                out.writeframes(bytes(getattr(self.server, "audio_bytes", 9600)))  # 無音
             self.send("audio/wav", fp.getvalue())
 
 
@@ -208,7 +208,7 @@ class SpeechTests(unittest.TestCase):
             dialog = self.dialog("棒読みちゃん", listener.getsockname()[1], "|鈴木《さとう》😀\n次の行\n終わり")
             dialog.play.click()
 
-            def receive(count, answer=None):
+            def receive(count, answer=None, size=4):
                 self.wait_for(lambda: select.select([listener], [], [], 0)[0], dialog)
                 with listener.accept()[0] as conn:
                     self.wait_for(lambda: select.select([conn], [], [], 0)[0], dialog)
@@ -216,7 +216,7 @@ class SpeechTests(unittest.TestCase):
                     with conn.makefile("rb") as stream:
                         packet = stream.read(count)
                     if answer is not None:
-                        conn.sendall(struct.pack("<I", answer))
+                        conn.sendall(answer.to_bytes(size, "little"))
                     return packet
 
             data = "さとう😀".encode()
@@ -225,11 +225,129 @@ class SpeechTests(unittest.TestCase):
             self.assertEqual(packet[15:], data)
             self.assertEqual(receive(2, 1), b"\x30\x01")
             self.assertEqual(receive(2, 0), b"\x30\x01")
+            self.assertEqual(receive(2, 1, 1), b"\x20\x01")
+            self.assertEqual(dialog._current.line, 0)
+            dialog.pause.click()
+            self.assertEqual(receive(2), b"\x10\x00")
+            self.assertEqual(dialog.pause.text(), "再開")
+            QTest.qWait(450)
+            with self.assertRaises(BlockingIOError):
+                listener.accept()
+            dialog.pause.click()
+            self.assertEqual(receive(2), b"\x20\x00")
+            self.assertEqual(receive(2, 0), b"\x30\x01")
+            self.assertEqual(receive(2, 0, 1), b"\x20\x01")
+            self.assertEqual(receive(15 + len("次の行".encode()))[15:].decode(), "次の行")
+            dialog.previous.click()
+            self.assertEqual(receive(2), b"\x30\x00")
+            self.assertEqual(receive(15 + len(data))[15:], data)
+            dialog.next.click()
+            self.assertEqual(receive(2), b"\x30\x00")
             self.assertEqual(receive(15 + len("次の行".encode()))[15:].decode(), "次の行")
             dialog.stop.click()
+            self.assertEqual(receive(2), b"\x30\x00")
             QTest.qWait(600)
             with self.assertRaises(BlockingIOError):
                 listener.accept()
+
+    def test_navigation_skips_empty_lines_and_parts_and_keeps_pause(self):
+        dialog = self.dialog("棒読みちゃん", 50001, "\n" + "長" * 300 + "\n　\n|鈴木《さとう》\n末尾\n")
+        sent = []
+        with patch.object(dialog, "_send_bouyomi", side_effect=lambda: sent.append(dialog._current.text)):
+            dialog.play.click()
+            self.assertFalse(dialog.previous.isEnabled())
+            self.assertEqual(sent, ["長" * 120])
+            dialog.next.click()
+            self.assertEqual(sent[-1], "さとう")
+            self.assertEqual(dialog._current.line, 3)
+            dialog.pause.click()
+            dialog.next.click()
+            self.assertFalse(dialog.next.isEnabled())
+            self.assertEqual(dialog.pause.text(), "再開")
+            self.assertEqual(len(sent), 2)
+            dialog.pause.click()
+            self.assertEqual(sent[-1], "末尾")
+            dialog.previous.click()
+            dialog.previous.click()
+            self.assertEqual(dialog._current.part, 0)
+            self.assertEqual(dialog._current.line, 1)
+            self.assertFalse(dialog.previous.isEnabled())
+            dialog.stop.click()
+            self.assertFalse(dialog.pause.isEnabled())
+            self.assertEqual(dialog.preview.extraSelections(), [])
+
+    def test_pause_resume_during_load_waits_for_loaded_media(self):
+        from PyQt6.QtMultimedia import QMediaPlayer
+        with patch.object(SpeechDialog, "_request"):
+            dialog = self.dialog("AivisSpeech", 10101, "一行")
+            dialog._set_voices(b'[{"name":"test","styles":[{"name":"talk","id":1}]}]')
+            player = Mock()
+            player.MediaStatus = QMediaPlayer.MediaStatus
+            dialog._player = player
+            dialog.play.click()
+            dialog._audio_ready(b"RIFF0000WAVE")
+            dialog.pause.click()
+            dialog.pause.click()
+            player.play.assert_not_called()
+            player.pause.assert_not_called()
+            dialog._media_status(QMediaPlayer.MediaStatus.LoadedMedia)
+            player.play.assert_called_once()
+            self.assertFalse(dialog._loading_audio)
+            dialog.stop.click()
+
+    def test_pause_and_move_during_synthesis(self):
+        server = HTTPServer(("127.0.0.1", 0), LocalEngine)
+        server.requests = []
+        server.audio_bytes = 36000
+        self.addCleanup(server.server_close)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        dialog = self.dialog("VOICEVOX", server.server_port, "先頭\n次の行\n最後")
+        self.wait_for(dialog.play.isEnabled, dialog)
+        dialog.play.click()
+        dialog.pause.click()
+        self.wait_for(lambda: dialog._next_audio is not None, dialog)
+        self.assertIsNone(dialog._buffer)
+        dialog.next.click()
+        self.assertIsNone(dialog._next_audio)
+        self.assertEqual(dialog._current.line, 1)
+        dialog.pause.click()
+        self.wait_for(lambda: dialog._buffer is not None and dialog._player.position() > 0, dialog)
+        dialog.pause.click()
+        self.wait_for(lambda: dialog._player.playbackState() == dialog._player.PlaybackState.PausedState, dialog)
+        QTest.qWait(400)
+        self.assertEqual(dialog._current.line, 1)
+        dialog.pause.click()
+        self.wait_for(lambda: dialog._current is None, dialog)
+        self.assertIn("終わりました", dialog.status.text())
+
+    def test_edit_invalidates_prefetched_audio_but_keeps_current_audio(self):
+        server = HTTPServer(("127.0.0.1", 0), LocalEngine)
+        server.requests = []
+        self.addCleanup(server.server_close)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        editor = n.QPlainTextEdit("再生中\n|鈴木《すずき》")
+        dialog = self.dialog("AivisSpeech", server.server_port, "")
+        dialog.bind_editor(editor, "原稿", n.reading_text)
+        self.wait_for(dialog.play.isEnabled, dialog)
+        dialog.play.click()
+        self.wait_for(lambda: dialog._buffer is not None, dialog)
+        dialog.pause.click()
+        self.wait_for(lambda: dialog._next_audio is not None, dialog)
+        self.assertEqual(dialog._requested_text, "すずき")
+        audio = dialog._buffer
+        cursor = n.QTextCursor(editor.document().lastBlock())
+        cursor.select(n.QTextCursor.SelectionType.LineUnderCursor)
+        cursor.insertText("|鈴木《さとう》")
+        self.assertEqual(dialog.preview.toPlainText(), "再生中\nさとう")
+        self.assertIsNone(dialog._next_audio)
+        self.assertIs(dialog._buffer, audio)
+        dialog.pause.click()
+        self.wait_for(lambda: dialog._current is None, dialog)
+        queries = [item[1]["text"][0] for item in server.requests if item[0] == "/audio_query"]
+        self.assertEqual(queries, ["再生中", "すずき", "さとう"])
+        dialog.close()
 
     def test_connection_failure_and_empty_manuscript(self):
         with socket.socket() as sock:

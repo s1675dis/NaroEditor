@@ -40,7 +40,7 @@ from PyQt6.QtGui import (
 from folder_counts import FOLDER_ROLE, FolderDelegate, FolderScan, path_key
 
 
-APP_VERSION = "1.6.0"
+APP_VERSION = "1.7.0"
 _GITHUB_API_LATEST = "https://api.github.com/repos/s1675dis/NaroEditor/releases/latest"
 
 # アップデータのパス（AppData\Roaming\NaroEditor\NaroEditorUpdater.exe）
@@ -2915,7 +2915,13 @@ class NaroEditor(QMainWindow):
     def _show_speech(self) -> None:
         ed = self._editor
         if ed is not None:
-            self._get_speech_dialog().show_text(self._tab_title(ed), reading_text(ed.toPlainText()))
+            self._get_speech_dialog().show_editor(ed, self._tab_title(ed), reading_text)
+
+    def _sync_speech(self) -> None:
+        dialog = self._speech_dialog
+        if dialog is not None and dialog.isVisible():
+            ed = self._editor
+            dialog.bind_editor(ed, self._tab_title(ed) if ed else "", reading_text)
 
     @staticmethod
     def _save_speech_settings(settings: dict) -> None:
@@ -3090,8 +3096,11 @@ class NaroEditor(QMainWindow):
                         self._close_tab(idx, pane)
                         return True
                 elif event.button() == Qt.MouseButton.LeftButton:
-                    self._active_pane = pane
                     idx = obj.tabAt(event.pos())
+                    if idx == pane.currentIndex() and self._active_pane is not pane:
+                        self._on_pane_tab_changed(pane, idx)
+                    else:
+                        self._active_pane = pane
                     self._drag_mode   = ""
                     self._drag_tab_idx = idx
                     self._drag_editor = None
@@ -4467,10 +4476,11 @@ class NaroEditor(QMainWindow):
 <li>読みたいタブを選び、「読み上げ」→「現在のタブを読み上げ…」を開きます。選択中のアプリが未起動なら自動で起動します。</li>
 <li>アプリと話者を選び、送信する本文を確認して「読み上げ開始」を押します。</li>
 </ol>
-<p>画面を開いた時点の全文が対象です。<code>|鈴木《さとう》</code> は「さとう」、傍点は本文だけを送ります。
-編集後の内容を反映するには、もう一度メニューから開いてください。原稿は変更されません。</p>
-<p>棒読みちゃんは Socket 連携を有効にしてください。「送信停止」で残りの送信を中止できます。
-送信済みの音声は棒読みちゃん側で停止します。他のアプリには「読み上げ用テキストをコピー」も使えます。</p>
+<p>「送信する本文」は選択中のタブの編集に合わせて更新されます。<code>|鈴木《さとう》</code> は「さとう」、傍点は本文だけを送ります。
+別のタブを選ぶと再生が止まり、本文が切り替わります。</p>
+<p>「前の行」「次の行」で空行を飛ばして原稿の改行単位で移動します。
+「一時停止」中も移動でき、「再開」で続きまたは移動先の行から読みます。</p>
+<p>棒読みちゃんは Socket 連携を有効にしてください。再生操作は棒読みちゃん全体に作用するため、ほかのアプリとの同時利用にご注意ください。</p>
 
 <h2>プロジェクトツリー</h2>
 <ul>
@@ -4554,6 +4564,7 @@ class NaroEditor(QMainWindow):
         dlg.exec()
 
     def _update_window_title(self) -> None:
+        self._sync_speech()
         cur = self._editor
         if cur is None:
             self.setWindowTitle("NaroEditor")

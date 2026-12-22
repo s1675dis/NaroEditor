@@ -5,25 +5,34 @@ from ctypes import wintypes
 import json
 import os
 import re
+import socket
 import struct
 import subprocess
 import sys
 import time
+from typing import NamedTuple
 from urllib.parse import urlencode
 
 from PyQt6.QtCore import QBuffer, QIODevice, Qt, QTimer, QUrl, pyqtSignal
+from PyQt6.QtGui import QColor, QTextCursor, QTextFormat
 from PyQt6.QtNetwork import (
     QHostAddress, QNetworkAccessManager, QNetworkProxy, QNetworkReply, QNetworkRequest,
     QTcpSocket,
 )
 from PyQt6.QtWidgets import (
     QApplication, QComboBox, QDialog, QFileDialog, QGridLayout, QHBoxLayout, QLabel,
-    QLineEdit, QMessageBox, QPlainTextEdit, QPushButton, QSpinBox, QVBoxLayout,
+    QLineEdit, QMessageBox, QPlainTextEdit, QPushButton, QSpinBox, QTextEdit, QVBoxLayout,
 )
 
 
 PORTS = {"AivisSpeech": 10101, "VOICEVOX": 50021, "棒読みちゃん": 50001}
 _BREAK = re.compile(r'[。！？!?]+[」』”）】]*')
+
+
+class SpeechUnit(NamedTuple):
+    line: int   # 原稿の行番号（0 始まり）
+    part: int   # 合成用に分けた同じ行内の位置
+    text: str
 
 
 def speech_chunks(text: str, limit: int = 120):
@@ -176,7 +185,7 @@ class SpeechDialog(QDialog):
     def __init__(self, parent, settings, colors):
         super().__init__(parent)
         self.setWindowTitle("読み上げ")
-        self.resize(570, 410)
+        self.resize(620, 460)
         self.setStyleSheet(f"""
             QComboBox, QSpinBox, QComboBox QAbstractItemView, QPlainTextEdit {{
                 background: {colors['input']}; color: {colors['fg']};
@@ -199,9 +208,15 @@ class SpeechDialog(QDialog):
         self._timer.setSingleShot(True)
         self._timer.timeout.connect(self._poll_bouyomi)
         self._player = self._buffer = None
+        self._loading_audio = False
         self._next_audio = None
-        self._chunks = []
-        self._index = 0
+        self._requested_text = None
+        self._source = None
+        self._anchor = None
+        self._current = None
+        self._paused = False
+        self._sent = False
+        self._highlight = QColor(colors["select"])
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 16, 16, 16)
@@ -234,29 +249,38 @@ class SpeechDialog(QDialog):
         layout.addWidget(self.title)
         self.preview = QPlainTextEdit()
         self.preview.setReadOnly(True)
+        self.preview.setUndoRedoEnabled(False)
         layout.addWidget(self.preview, 1)
         self.status = QLabel()
         self.status.setWordWrap(True)
-        layout.addWidget(self.status)
         row = QHBoxLayout()
+        row.addWidget(self.status, 1)
         copy = QPushButton("読み上げ用テキストをコピー")
         copy.clicked.connect(lambda: QApplication.clipboard().setText(self.preview.toPlainText()))
         row.addWidget(copy)
-        row.addStretch()
+        layout.addLayout(row)
+        row = QHBoxLayout()
         self.play = QPushButton("読み上げ開始")
         self.play.setObjectName("play")
+        self.previous = QPushButton("前の行")
+        self.pause = QPushButton("一時停止")
+        self.next = QPushButton("次の行")
         self.stop = QPushButton("停止")
         self.stop.setEnabled(False)
-        row.addWidget(self.play)
-        row.addWidget(self.stop)
+        for button in (self.play, self.previous, self.pause, self.next, self.stop):
+            row.addWidget(button, 1)
+        self._update_controls()
         layout.addLayout(row)
         self.play.clicked.connect(self._start)
+        self.previous.clicked.connect(lambda: self._move_line(-1))
+        self.next.clicked.connect(lambda: self._move_line(1))
+        self.pause.clicked.connect(self._toggle_pause)
         self.stop.clicked.connect(self.cancel)
         self.engine.currentTextChanged.connect(self._change_engine)
         self.refresh.clicked.connect(self._voices)
         self.port.valueChanged.connect(self._port_changed)
         self.port.editingFinished.connect(self._port_edited)
-        self.finished.connect(self.cancel)
+        self.finished.connect(self._closed)
 
     @property
     def _bouyomi(self):
@@ -267,7 +291,7 @@ class SpeechDialog(QDialog):
         return self._settings.get("paths", {}).get(self.engine.currentText())
 
     def edit_settings(self):
-        if self._chunks:
+        if self._current:
             QMessageBox.information(self, "読み上げ", "読み上げを停止してから設定を変更してください。")
             return
         dialog = SpeechSettingsDialog(self if self.isVisible() else self.parentWidget(),
@@ -284,14 +308,68 @@ class SpeechDialog(QDialog):
                 self._change_engine()
         dialog.deleteLater()
 
+    def _closed(self):
+        self.cancel()
+        self._detach_editor()
+
+    def _detach_editor(self):
+        if self._source is not None:
+            self._source.document().contentsChange.disconnect(self._edit)
+            self._source = None
+
+    def bind_editor(self, editor, name, convert):
+        self.title.setText(f"送信する本文　{name}")
+        if editor is self._source:
+            return
+        if self._current:
+            self.cancel("タブを切り替えたため、読み上げを停止しました。")
+        self._detach_editor()
+        self._source = editor
+        self._convert = convert
+        self.preview.setPlainText(convert(editor.toPlainText()) if editor else "")
+        if editor is not None:
+            editor.document().contentsChange.connect(self._edit)
+
+    def show_editor(self, editor, name, convert):
+        self.bind_editor(editor, name, convert)
+        self._open()
+
     def show_text(self, name, text):
-        if not self._chunks:
-            self.title.setText(f"送信する本文　{name}")
-            self.preview.setPlainText(text)
+        self._detach_editor()
+        self.title.setText(f"送信する本文　{name}")
+        self.preview.setPlainText(text)
+        self._open()
+
+    def _open(self):
+        if not self.isVisible():
             self._change_engine()
         self.show()
         self.raise_()
         self.activateWindow()
+
+    def _edit(self, position, removed, added):
+        # Qt の位置は UTF-16 単位。ルビの変換で文字幅が変わるため、行単位で対応させる。
+        source = self._source.document()
+        dest = self.preview.document()
+        start = source.findBlock(position)
+        end = source.findBlock(position + added)
+        first = start.blockNumber()
+        last = end.blockNumber()
+        delta = source.blockCount() - dest.blockCount()
+        if not start.isValid() or not end.isValid() or not (0 <= first <= last - delta < dest.blockCount()):
+            self.preview.setPlainText(self._convert(self._source.toPlainText()))
+        else:
+            src = QTextCursor(start)
+            src.setPosition(end.position() + end.length() - 1, QTextCursor.MoveMode.KeepAnchor)
+            text = self._convert(src.selectedText().replace("\u2029", "\n"))
+            old_end = dest.findBlockByNumber(last - delta)
+            dst = QTextCursor(dest.findBlockByNumber(first))
+            dst.setPosition(old_end.position() + old_end.length() - 1, QTextCursor.MoveMode.KeepAnchor)
+            if dst.selectedText().replace("\u2029", "\n") == text:
+                return
+            dst.insertText(text)
+        if self._current:
+            self._edited_playback()
 
     def _change_engine(self):
         name = self.engine.currentText()
@@ -323,12 +401,11 @@ class SpeechDialog(QDialog):
         self.refresh.setText("再接続" if self._bouyomi else "話者を更新")
         self.refresh.setEnabled(not self._bouyomi or bool(self._exe))
         self.voice.setEnabled(not self._bouyomi)
-        self.stop.setText("送信停止" if self._bouyomi else "停止")
         if self._bouyomi:
             self.voice.addItem("棒読みちゃん側の設定")
             self.voice.setCurrentIndex(0)
             if not self._exe:
-                self.status.setText("棒読みちゃんのSocket連携を有効にしてください。送信済みの音声は棒読みちゃん側で停止できます。")
+                self.status.setText("棒読みちゃんのSocket連携を有効にしてください。")
                 return
         self.status.setText("読み上げアプリに接続しています…")
         self._probe()
@@ -425,40 +502,173 @@ class SpeechDialog(QDialog):
         name = self.engine.currentText()
         self.cancel(f"{name} と通信できません。アプリを起動し、ポート {self.port.value()} を確認してください。")
 
-    def _start(self):
-        if self._chunks:
+    def _find_line(self, line, step=1):
+        block = self.preview.document().findBlockByNumber(line)
+        while block.isValid():
+            if block.text().strip():
+                return block.blockNumber()
+            block = block.next() if step > 0 else block.previous()
+        return None
+
+    def _unit(self, line, part=0):
+        if self._parts_line != line:
+            block = self.preview.document().findBlockByNumber(line)
+            self._parts = list(speech_chunks(block.text()))
+            self._parts_line = line
+        if part < len(self._parts):
+            return SpeechUnit(line, part, self._parts[part])
+        return None
+
+    def _following(self):
+        cur = self._current
+        more = self._unit(cur.line, cur.part + 1)
+        if more:
+            return more
+        line = self._find_line(cur.line + 1)
+        return self._unit(line) if line is not None else None
+
+    def _update_controls(self):
+        cur = self._current
+        self.previous.setEnabled(bool(cur and self._find_line(cur.line - 1, -1) is not None))
+        self.next.setEnabled(bool(cur and self._find_line(cur.line + 1) is not None))
+        self.pause.setEnabled(cur is not None)
+        self.pause.setText("再開" if self._paused else "一時停止")
+        if cur is None:
+            self.preview.setExtraSelections([])
+            self._anchor = None
             return
-        self._chunks = list(speech_chunks(self.preview.toPlainText()))
-        if not self._chunks:
+        if self._source is not None:
+            # 原稿側で行頭を追跡。手前の行を増減しても読んでいる行を見失わない。
+            self._anchor = QTextCursor(self._source.document().findBlockByNumber(cur.line))
+        state = "一時停止中" if self._paused else "読み上げ中"
+        self.status.setText(f"{state}　{cur.line + 1} / {self.preview.blockCount()} 行")
+        selection = QTextEdit.ExtraSelection()
+        selection.format.setBackground(self._highlight)
+        selection.format.setProperty(QTextFormat.Property.FullWidthSelection, True)
+        cursor = QTextCursor(self.preview.document().findBlockByNumber(cur.line))
+        if self.preview.textCursor().blockNumber() != cur.line:
+            self.preview.setTextCursor(cursor)
+        if cursor.block().lineCount() > 1:
+            cursor.movePosition(QTextCursor.MoveOperation.EndOfBlock, QTextCursor.MoveMode.KeepAnchor)
+        selection.cursor = cursor
+        self.preview.setExtraSelections([selection])
+        self.preview.ensureCursorVisible()
+
+    def _start(self):
+        if self._current:
+            return
+        first = self._find_line(0)
+        if first is None:
             self.status.setText("読み上げる本文がありません。")
             return
         name = self.engine.currentText()
         self._settings["engine"] = name
         self._settings[name] = {"port": self.port.value(), "style": self.voice.currentData()}
         self.settingsChanged.emit(self._settings.copy())
-        self._index = 0
         for widget in (self.engine, self.port, self.voice, self.refresh, self.play, self.settings_button):
             widget.setEnabled(False)
         self.stop.setEnabled(True)
-        if self._bouyomi:
-            self._send_bouyomi()
-        else:
-            self.status.setText("音声を作成しています…")
-            self._synthesize()
+        self._parts_line = None
+        self._begin_unit(self._unit(first))
 
-    def _synthesize(self):
-        style = self.voice.currentData()
-        def synthesize(query):
-            self._request("synthesis", self._audio_ready, {"speaker": style}, query)
-        self._request("audio_query", synthesize,
-                      {"speaker": style, "text": self._chunks[self._index]}, b"")
+    def _begin_unit(self, unit):
+        if unit is None:
+            self.cancel("読み上げが終わりました。")
+            return
+        self._current = unit
+        self._update_controls()
+        if not self._paused:
+            if self._bouyomi:
+                self._send_bouyomi()
+            else:
+                self._ensure_audio()
+
+    def _move_line(self, step):
+        if self._current is None:
+            return
+        line = self._find_line(self._current.line + step, step)
+        if line is not None:
+            self._jump(self._unit(line))
+
+    def _jump(self, unit):
+        # 行を移動したら、古い先読み結果が遅れて再生されないよう破棄する。
+        if not self._discard_playback():
+            self.cancel("棒読みちゃんの読み上げを切り替えられませんでした。")
+            return
+        self._begin_unit(unit)
+
+    def _edited_playback(self):
+        cur = self._current
+        self._parts_line = None
+        anchor = self._anchor.blockNumber()
+        line = self._find_line(anchor)
+        if line is None:
+            self._jump(None)
+            return
+        updated = self._unit(line, cur.part) or self._unit(line)
+        if line != anchor or (updated.text != cur.text and
+                              (self._paused or (self._buffer is None and not self._sent))):
+            self._jump(updated)
+            return
+        # 既に発声中の部分は最後まで読み、次の部分から編集結果を使う。
+        self._current = updated
+        self._update_controls()
+        if not self._bouyomi:
+            self._ensure_audio()
+
+    def _toggle_pause(self):
+        if not self._current:
+            return
+        self._paused = not self._paused
+        if self._bouyomi:
+            if self._sent:
+                if not self._control(0x10 if self._paused else 0x20):
+                    self._connection_error()
+                    return
+                if self._paused:
+                    self._timer.stop()
+                    self._close_socket()
+                else:
+                    self._timer.start(300)
+            elif self._paused:
+                self._close_socket()
+            else:
+                self._send_bouyomi()
+        elif self._buffer is not None and not self._loading_audio:
+            if self._paused:
+                self._player.pause()
+            else:
+                self._player.play()
+                self._ensure_audio()
+        elif not self._paused:
+            self._ensure_audio()
+        self._update_controls()
+
+    def _ensure_audio(self):
+        # 再生中は次の一件を先読みし、編集で読みが変わった場合のみ取り直す。
+        unit = self._following() if self._buffer is not None else self._current
+        text = unit.text if unit else None
+        if self._requested_text != text:
+            self._abort_request()
+            self._requested_text = None
+            self._next_audio = None
+        if self._paused or not text:
+            return
+        if self._next_audio is not None and self._buffer is None:
+            self._play_next()
+        elif self._requested_text is None:
+            self._requested_text = text
+            style = self.voice.currentData()
+            def synthesize(query):
+                self._request("synthesis", self._audio_ready, {"speaker": style}, query)
+            self._request("audio_query", synthesize, {"speaker": style, "text": text}, b"")
 
     def _audio_ready(self, data):
         if data[:4] != b"RIFF" or data[8:12] != b"WAVE":
             self.cancel("読み上げアプリから音声を取得できませんでした。")
             return
         self._next_audio = data
-        if self._buffer is None:
+        if self._buffer is None and not self._paused:
             self._play_next()
 
     def _play_next(self):
@@ -471,32 +681,32 @@ class SpeechDialog(QDialog):
             self._player.errorOccurred.connect(self._audio_error)
         self._buffer = QBuffer(self)
         self._buffer.setData(self._next_audio)
-        self._next_audio = None
+        self._next_audio = self._requested_text = None
         self._buffer.open(QIODevice.OpenModeFlag.ReadOnly)
-        self._index += 1
-        self.status.setText(f"読み上げ中　{self._index} / {len(self._chunks)}")
+        # 読み込み中に play / pause が重なると、再開しても再生位置が
+        # 0 のまま進まないことがある。読み込み完了時に最新の操作を反映する。
+        self._loading_audio = True
         self._player.setSourceDevice(self._buffer, QUrl("speech.wav"))
-        self._player.play()
-        # 再生と並行して次の一件だけを先読みする。
-        if self._index < len(self._chunks):
-            self._synthesize()
+        if self._current:
+            self._ensure_audio()
 
     def _audio_error(self, error, message):
-        if self._chunks:
+        if self._buffer is not None:
             self.cancel("音声を再生できませんでした。" + message)
 
     def _media_status(self, status):
+        if status == self._player.MediaStatus.LoadedMedia and self._loading_audio:
+            self._loading_audio = False
+            if not self._paused:
+                self._player.play()
+            return
         if status != self._player.MediaStatus.EndOfMedia or self._buffer is None:
             return
         self._release_audio()
-        if self._next_audio is not None:
-            self._play_next()
-        elif self._index >= len(self._chunks):
-            self.cancel("読み上げが終わりました。")
-        else:
-            self.status.setText("次の音声を作成しています…")
+        self._begin_unit(self._following())
 
     def _release_audio(self):
+        self._loading_audio = False
         if self._buffer is not None:
             buffer, self._buffer = self._buffer, None
             self._player.stop()
@@ -504,13 +714,22 @@ class SpeechDialog(QDialog):
             buffer.deleteLater()
 
     def _send_bouyomi(self):
-        self._tcp(bouyomi_packet(self._chunks[self._index]))
+        self._tcp(bouyomi_packet(self._current.text))
+
+    def _control(self, command):
+        # 操作の順序を保つ。全タスクのクリアは他のアプリの依頼まで消すため使わない。
+        try:
+            with socket.create_connection(("127.0.0.1", self.port.value()), timeout=0.25) as conn:
+                conn.sendall(struct.pack("<H", command))
+            return True
+        except OSError:
+            return False
 
     def _poll_bouyomi(self):
-        # GetTaskCount。大量の文章を一括でキューに積まない。
-        self._tcp(struct.pack("<H", 0x0130), poll=True)
+        if self._sent and not self._paused:
+            self._tcp(struct.pack("<H", 0x0130), poll=True)
 
-    def _tcp(self, data, poll=False, probe=False):
+    def _tcp(self, data, poll=False, probe=False, playing=False):
         sock = QTcpSocket(self)
         self._socket = sock
         sock.setProxy(QNetworkProxy(QNetworkProxy.ProxyType.NoProxy))
@@ -531,33 +750,40 @@ class SpeechDialog(QDialog):
         def sent():
             if self._socket is not sock:
                 return
-            if poll:
-                if sock.bytesAvailable() < 4:
+            if poll or playing:
+                size = 1 if playing else 4
+                if sock.bytesAvailable() < size:
                     return
-                pending, = struct.unpack("<I", bytes(sock.read(4)))
+                pending = int.from_bytes(bytes(sock.read(size)), "little")
                 self._close_socket()
                 if probe:
                     self._deadline = None
                     self.play.setEnabled(True)
-                    self.status.setText("棒読みちゃんに接続しました。送信済みの音声は棒読みちゃん側で停止できます。")
+                    self.status.setText("棒読みちゃんに接続しました。")
                 elif pending:
-                    self._timer.start(500)
+                    self._timer.start(300)
+                elif not playing:
+                    # 待ち行列が空でも最後の音声を再生していることがある。
+                    self._tcp(struct.pack("<H", 0x0120), playing=True)
                 else:
-                    self._send_bouyomi()
+                    self._sent = False
+                    self._begin_unit(self._following())
             elif sock.bytesToWrite() == 0:
                 self._close_socket()
-                self._index += 1
-                if self._index == len(self._chunks):
-                    self.cancel("棒読みちゃんに全文を送信しました。")
-                else:
-                    self.status.setText(f"棒読みちゃんに送信中　{self._index} / {len(self._chunks)}")
-                    self._timer.start(300)
+                self._sent = True
+                self._timer.start(300)
 
         timeout.timeout.connect(failed)
         timeout.start(1000 if probe else 4000)
-        sock.connected.connect(lambda: sock.write(data) if self._socket is sock else None)
+        def connected():
+            if self._socket is sock:
+                sock.write(data)
+                if not poll and not playing:
+                    self._sent = True
+
+        sock.connected.connect(connected)
         sock.errorOccurred.connect(failed)
-        (sock.readyRead if poll else sock.bytesWritten).connect(sent)
+        (sock.readyRead if poll or playing else sock.bytesWritten).connect(sent)
         sock.connectToHost(QHostAddress.SpecialAddress.LocalHost, self.port.value())
 
     def _close_socket(self):
@@ -566,15 +792,30 @@ class SpeechDialog(QDialog):
             sock.disconnectFromHost()
             sock.deleteLater()
 
-    def cancel(self, message=None):
+    def _discard_playback(self):
         self._timer.stop()
-        self._startup.stop()
-        self._deadline = None
         self._abort_request()
         self._close_socket()
-        self._chunks = []
-        self._next_audio = None
+        self._next_audio = self._requested_text = None
         self._release_audio()
+        if self._sent:
+            self._sent = False
+            ok = self._control(0x30)  # Skip
+            if self._paused:
+                ok = self._control(0x20) and ok
+            return ok
+        return True
+
+    def cancel(self, message=None):
+        self._startup.stop()
+        self._deadline = None
+        if not self._discard_playback():
+            message = "棒読みちゃんの再生状態を確認してください。"
+        self._current = None
+        self._parts = []
+        self._parts_line = None
+        self._paused = False
+        self._update_controls()
         self.stop.setEnabled(False)
         self.settings_button.setEnabled(True)
         self.engine.setEnabled(True)
@@ -582,7 +823,4 @@ class SpeechDialog(QDialog):
         self.play.setEnabled(self._bouyomi or self.voice.count() > 0)
         self.voice.setEnabled(not self._bouyomi)
         self.refresh.setEnabled(not self._bouyomi or bool(self._exe))
-        if not isinstance(message, str):
-            message = ("送信を停止しました。送信済みの音声は棒読みちゃん側で停止できます。"
-                       if self._bouyomi else "読み上げを停止しました。")
-        self.status.setText(message)
+        self.status.setText(message if isinstance(message, str) else "読み上げを停止しました。")
