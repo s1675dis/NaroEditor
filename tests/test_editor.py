@@ -647,6 +647,53 @@ class EditorTests(unittest.TestCase):
         dialog._replace_all()
         self.assertEqual(self.ed.toPlainText(), r"😀𠮷 い1 \92 \93")
 
+    def test_speech_settings_saved_without_launch_or_losing_port(self):
+        exe = self.root / "テスト.exe"
+        exe.touch()
+        original = {"VOICEVOX": {"port": 50022, "style": 3}}
+        n._save_cfg({"speech": original})
+
+        def configure(dialog):
+            dialog.engine.setCurrentText("VOICEVOX")
+            dialog.paths["VOICEVOX"].setText(str(exe))
+            dialog.accept()
+            return dialog.result()
+
+        with patch("speech.SpeechSettingsDialog.exec", configure), patch("speech.launch_reader") as launch:
+            self.window._edit_speech_settings()
+            self.assertFalse(self.window._speech_dialog.isVisible())
+            self.assertIsNone(self.window._speech_dialog._reply)
+            launch.assert_not_called()
+        settings = n._load_cfg()["speech"]
+        self.assertEqual(settings["paths"], {"VOICEVOX": str(exe)})
+        self.assertEqual(settings["engine"], "VOICEVOX")
+        self.assertEqual(settings["VOICEVOX"], original["VOICEVOX"])
+        with patch("speech.SpeechSettingsDialog.exec", return_value=0):
+            self.window._edit_speech_settings()
+        self.assertEqual(n._load_cfg()["speech"], settings)
+
+    def test_speech_uses_only_current_unsaved_tab_without_changing_it(self):
+        self.ed.setPlainText("別のタブ")
+        self.window._new_tab()
+        self.window._split_view("V")
+        active = self.window._editor
+        active.insertPlainText("今日は|鈴木《さとう》さんと話す。")
+        active.selectAll()
+        active.setReadOnly(True)
+        n._save_cfg({"speech": {"engine": "棒読みちゃん"}})
+        with patch("speech.SpeechDialog.show"):
+            self.window._show_speech()
+        dlg = self.window._speech_dialog
+        self.assertEqual(dlg.preview.toPlainText(), "今日はさとうさんと話す。")
+        self.assertEqual(active.textCursor().selectedText(), "今日は|鈴木《さとう》さんと話す。")
+        self.assertTrue(active.document().isModified())
+        self.assertTrue(active.isReadOnly())
+        self.assertFalse(dlg.stop.isEnabled())
+        self.assertIsNone(dlg._socket)
+        with patch.object(n.QApplication, "clipboard") as cb:
+            self.window._copy_reading()
+            cb.return_value.setText.assert_called_once_with("今日はさとうさんと話す。")
+
     def test_read_only(self):
         self.ed.setPlainText("abc\ndef")
         self.ed.selectAll()

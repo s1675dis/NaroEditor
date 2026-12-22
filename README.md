@@ -13,6 +13,7 @@
 - **マルチタブ / 分割ペイン** — タブを左右・上下に分割して同時編集
 - **プロジェクトツリー** — フォルダをプロジェクトとして登録し、ファイルをツリー表示。エクスプローラーの変更をリアルタイムで反映
 - **ルビ・傍点の挿入** — なろう/カクヨム・Pixiv 形式に対応したショートカット挿入
+- **原稿の読み上げ** — ルビを読み仮名に置き換え、AivisSpeech・VOICEVOX・棒読みちゃんと連携
 - **リアルタイムプレビュー** — フロート / ドッキング切り替え可能。5テーマ対応（小説家になろう・カクヨム・Pixiv小説・Pixiv Fanbox）。25〜100% の表示倍率変更に対応
 - **クラッシュリカバリー** — 30秒ごとに自動保存。強制終了後の次回起動時に未保存の内容を復元
 - **文字コード自動判別** — UTF-8・Shift_JIS・EUC-JP などを自動検出して開く
@@ -79,6 +80,28 @@
 |---|---|
 | プレビューの表示 / 非表示 | `Ctrl+Shift+P` |
 
+### 読み上げ
+
+1. 使用する音声合成アプリを同じ PC にインストールします。アプリや音声モデルは NaroEditor には含まれません。
+2. 「読み上げ」→「読み上げアプリの設定…」で使用するアプリを選び、「参照…」からそのアプリの実行ファイル（`.exe`）を指定して保存します。読み上げ画面の「設定…」からも変更できます。
+3. 読みたいタブで「読み上げ」→「現在のタブを読み上げ…」を開くと、選択中のアプリが起動します。すでに起動している場合はそのまま接続します。
+4. 話者と変換後の本文を確認し、「読み上げ開始」を押します。長い初回設定などで接続が間に合わない場合は、アプリ側の準備を終えてから「話者を更新」または「再接続」を押してください。
+
+自動起動するアプリは個別に指定できます。実行ファイルの欄を空にして保存すると、そのアプリは手動起動になります。NaroEditor を起動しただけでは読み上げアプリは起動しません。読み上げ画面を閉じても、起動したアプリは終了しません。
+
+| アプリ | 既定ポート | 設定 |
+|---|---|---|
+| [AivisSpeech](https://aivis-project.com/) | 10101 | NaroEditor で話者とスタイルを選択 |
+| [VOICEVOX](https://voicevox.hiroshiba.jp/) | 50021 | NaroEditor で話者とスタイルを選択 |
+| [棒読みちゃん](https://chi.usamimi.info/Program/Application/BouyomiChan/) | 50001 | Socket 連携を有効にし、棒読みちゃん側で声を設定 |
+
+対象は読み上げ画面を開いた時点のアクティブなタブの全文です。未保存の内容も含みます。原稿は変更しません。編集後の本文や別のタブを読むときは、停止してから再度メニューを開いてください。
+
+- `|鈴木《さとう》`、`｜鈴木《さとう》`、`鈴木《さとう》`、`[[rb:鈴木 > さとう]]` はいずれも「さとう」と送ります。傍点は本文を残します。
+- 本文は「読み上げ開始」を押した後、同じ PC の指定アプリに短く区切って送信します。棒読みちゃんで長文が省略される場合は、アプリ側の文字数制限などを確認してください。
+- AivisSpeech・VOICEVOX は「停止」で音声と次の合成を止めます。棒読みちゃんの「送信停止」は未送信分を止めます。送信済みの音声は棒読みちゃん側で停止してください。
+- 「読み上げ用テキストをコピー」で、他のアプリにも変換後の全文を貼り付けられます。
+
 ### プロジェクトツリー
 
 | 操作 | 方法 |
@@ -120,7 +143,7 @@ Windows で Python 3.14、PyInstaller 6.20.0、.NET Framework 4.x の C# コン�
 ```powershell
 python -m pip install -r requirements.txt PyInstaller==6.20.0
 python -m unittest discover -s tests -v
-$out = "dist\v1.5.0"
+$out = "dist\v1.6.0"
 New-Item -ItemType Directory -Path $out -Force | Out-Null
 & "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /target:winexe /optimize+ /codepage:65001 /reference:System.Windows.Forms.dll /reference:System.Drawing.dll /win32icon:NaroEditor.ico "/out:$out\NaroEditorUpdater.exe" NaroEditorUpdater.cs
 python -m PyInstaller --distpath $out NaroEditor.spec
@@ -139,6 +162,12 @@ python -m unittest discover -s tests -p test_preview.py -v
 自動更新には同じ GitHub Release に `NaroEditor.exe` と `NaroEditorUpdater.exe` の両方が必要です。実行ログは `%APPDATA%\NaroEditor\updater.log` に記録されます。起動を確認できなかった場合、旧版は本体と同じフォルダの `.bak` ファイルに残ります。
 
 ## 変更履歴
+
+### v1.6.0
+
+- 「読み上げ」メニューを追加。開いている原稿のルビと傍点を処理して、AivisSpeech・VOICEVOX・棒読みちゃんに送信できます。
+- 読み上げアプリごとに実行ファイルを登録し、読み上げ画面から自動起動できるようにしました。
+- 読み上げ用テキストの確認とコピー、話者の選択、長文の分割送信に対応しました。
 
 ### v1.5.0
 

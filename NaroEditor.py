@@ -40,7 +40,7 @@ from PyQt6.QtGui import (
 from folder_counts import FOLDER_ROLE, FolderDelegate, FolderScan, path_key
 
 
-APP_VERSION = "1.5.0"
+APP_VERSION = "1.6.0"
 _GITHUB_API_LATEST = "https://api.github.com/repos/s1675dis/NaroEditor/releases/latest"
 
 # アップデータのパス（AppData\Roaming\NaroEditor\NaroEditorUpdater.exe）
@@ -401,11 +401,52 @@ def detect_encoding(data: bytes, *, partial: bool = False) -> str:
 # Narou / Pixiv format — 正規表現（プレビュー描画と共用）
 # ---------------------------------------------------------------------------
 _RE_EMPH           = re.compile(r'《《([^《》\n]+?)》》')
-_RE_RUBY1          = re.compile(r'\|([^|《》\n]+?)《([^《》\n]+?)》')
-_RE_RUBY2          = re.compile(r'([一-鿿㐀-䶿々ヶ豈-﩯]+)《([^《》\n]+?)》')
-_RE_RUBY_PIXIV_RAW = re.compile(r'\[\[rb:([^\]\n]+?)\s*>\s*([^\]\n]+?)\]\]')
-_RE_EMPH_PIXIV_RAW = re.compile(r'\[\[emphasismark:([^\]\n]+?)\s*>\s*([^\]]*)\]\]')
+_RE_RUBY1          = re.compile(r'[|｜]([^|｜《》\n]+)《([^《》\n]*)》')
+_KANJI             = r'[一-鿿㐀-䶿々ヶ豈-﩯]'
+_RE_RUBY2          = re.compile(rf'(?<!{_KANJI})({_KANJI}+)《([^《》\n]*)》')
+_RE_RUBY_PIXIV_RAW = re.compile(r'\[\[rb:([^\]\n>]+?)[ \t]*>([^\]\n]*)\]\]')
+_RE_EMPH_PIXIV_RAW = re.compile(r'\[\[emphasismark:([^\]\n>]+?)[ \t]*>([^\]\n]*)\]\]')
 _RE_HR_LINE        = re.compile(r'^[─━ー＝－\-=]{3,}$')
+
+
+def _markup_segments(line: str):
+    """プレビューと読み上げで同じ範囲を使い、明示ルビの中の漢字を二重に拾わない。"""
+    matches = []
+    for pattern, kind in (
+        (_RE_EMPH_PIXIV_RAW, "emph_pixiv"),
+        (_RE_EMPH, "emph"),
+        (_RE_RUBY_PIXIV_RAW, "ruby"),
+        (_RE_RUBY1, "ruby"),
+        (_RE_RUBY2, "ruby"),
+    ):
+        matches.extend((m.start(), m.end(), kind, m) for m in pattern.finditer(line))
+    matches.sort(key=lambda segment: segment[0])
+    pos = 0
+    for segment in matches:
+        if segment[0] >= pos:
+            yield segment
+            pos = segment[1]
+
+
+def reading_text(text: str) -> str:
+    """原稿を変更せず、ルビは読み、傍点と未入力のルビは親文字にする。"""
+    lines = text.split("\n")
+    for i, line in enumerate(lines):
+        if "《" not in line and "[[" not in line:
+            continue
+        parts = []
+        pos = 0
+        for start, end, kind, match in _markup_segments(line):
+            parts.append(line[pos:start])
+            reading = match.group(2).strip() if kind == "ruby" else ""
+            if not reading.strip("・﹅﹆●○◦"):
+                reading = match.group(1)
+            parts.append(reading)
+            pos = end
+        parts.append(line[pos:])
+        lines[i] = "".join(parts)
+    return "\n".join(lines)
+
 
 # ---------------------------------------------------------------------------
 # Preview themes（QTextBrowser 用）
@@ -1854,27 +1895,8 @@ class PreviewBrowser(QTextBrowser):
             cursor.insertText(s, base_fmt)
             return
 
-        segs: list[tuple[int, int, str, re.Match]] = []
-        for pat, kind in (
-            (_RE_EMPH_PIXIV_RAW, "emph_pixiv"),
-            (_RE_EMPH,           "emph"),
-            (_RE_RUBY_PIXIV_RAW, "ruby"),
-            (_RE_RUBY1,          "ruby"),
-            (_RE_RUBY2,          "ruby"),
-        ):
-            for m in pat.finditer(s):
-                segs.append((m.start(), m.end(), kind, m))
-        segs.sort(key=lambda x: x[0])
-
-        filtered: list[tuple[int, int, str, re.Match]] = []
-        pos = 0
-        for seg in segs:
-            if seg[0] >= pos:
-                filtered.append(seg)
-                pos = seg[1]
-
         text_pos = 0
-        for start, end, kind, m in filtered:
+        for start, end, kind, m in _markup_segments(s):
             if start > text_pos:
                 cursor.setCharFormat(base_fmt)
                 cursor.insertText(s[text_pos:start])
@@ -2660,6 +2682,7 @@ class NaroEditor(QMainWindow):
         self._preview: PreviewWindow | None = None
         self._preview_mode: str = cfg.get("preview_mode", "float")
         self._search_dialog: SearchReplaceDialog | None = None
+        self._speech_dialog = None
         self._drag_editor: CodeEditor | None = None
         self._drag_pane: QTabWidget | None = None
         self._drag_mode: str = ""          # "" | "slide" | "float"
@@ -2866,12 +2889,50 @@ class NaroEditor(QMainWindow):
         self._act_merge.setEnabled(False)
         vm.aboutToShow.connect(self._update_view_menu)
 
+        speech = mb.addMenu("読み上げ")
+        speech.addAction("現在のタブを読み上げ…", self._show_speech)
+        speech.addAction("読み上げ用テキストをコピー", self._copy_reading)
+        speech.addSeparator()
+        speech.addAction("読み上げアプリの設定…", self._edit_speech_settings)
+
         hm = mb.addMenu("ヘルプ")
         hm.addAction("使い方", QKeySequence("F1"), self._show_help)
         hm.addSeparator()
         self._act_check_update = hm.addAction("アップデートを確認", self._check_for_update_manual)
         hm.addSeparator()
         hm.addAction("バージョン情報", self._show_about)
+
+    def _get_speech_dialog(self):
+        from speech import SpeechDialog
+        if self._speech_dialog is None:
+            self._speech_dialog = SpeechDialog(self, _load_cfg().get("speech", {}), C)
+            self._speech_dialog.settingsChanged.connect(self._save_speech_settings)
+        return self._speech_dialog
+
+    def _edit_speech_settings(self) -> None:
+        self._get_speech_dialog().edit_settings()
+
+    def _show_speech(self) -> None:
+        ed = self._editor
+        if ed is not None:
+            self._get_speech_dialog().show_text(self._tab_title(ed), reading_text(ed.toPlainText()))
+
+    @staticmethod
+    def _save_speech_settings(settings: dict) -> None:
+        cfg = _load_cfg()
+        cfg["speech"] = settings
+        _save_cfg(cfg)
+
+    def _copy_reading(self) -> None:
+        ed = self._editor
+        if ed is None:
+            return
+        text = reading_text(ed.toPlainText())
+        if text.strip():
+            QApplication.clipboard().setText(text)
+            self.statusBar().showMessage("読み上げ用テキストをコピーしました。", 3000)
+        else:
+            self.statusBar().showMessage("読み上げる本文がありません。", 3000)
 
     # ------------------------------------------------------------------
     # Pane factory and split helpers
@@ -3574,6 +3635,8 @@ class NaroEditor(QMainWindow):
         _save_cfg(cfg)
         if self._preview is not None:
             self._preview.close()
+        if self._speech_dialog is not None:
+            self._speech_dialog.close()
         self._lock_mgr.unlock_all()
         self._clear_recovery()
         event.accept()
@@ -4396,6 +4459,18 @@ class NaroEditor(QMainWindow):
 <tr><td>傍点（なろう/カクヨム）</td><td><code>Alt+/</code></td><td>選択 → <code>|文《・》|字《・》</code></td></tr>
 <tr><td>傍点（Pixiv）</td><td><code>Alt+.</code></td><td>選択 → <code>[[emphasismark:文字 &gt; ﹅]]</code></td></tr>
 </table>
+
+<h2>読み上げ</h2>
+<ol>
+<li>「読み上げ」→「読み上げアプリの設定…」で、AivisSpeech、VOICEVOX、棒読みちゃんのいずれかを選び、
+「参照…」で実行ファイル（.exe）を指定して保存します。空欄のアプリは手動で起動してください。</li>
+<li>読みたいタブを選び、「読み上げ」→「現在のタブを読み上げ…」を開きます。選択中のアプリが未起動なら自動で起動します。</li>
+<li>アプリと話者を選び、送信する本文を確認して「読み上げ開始」を押します。</li>
+</ol>
+<p>画面を開いた時点の全文が対象です。<code>|鈴木《さとう》</code> は「さとう」、傍点は本文だけを送ります。
+編集後の内容を反映するには、もう一度メニューから開いてください。原稿は変更されません。</p>
+<p>棒読みちゃんは Socket 連携を有効にしてください。「送信停止」で残りの送信を中止できます。
+送信済みの音声は棒読みちゃん側で停止します。他のアプリには「読み上げ用テキストをコピー」も使えます。</p>
 
 <h2>プロジェクトツリー</h2>
 <ul>
