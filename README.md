@@ -51,7 +51,11 @@
 | 検索 | `Ctrl+F` |
 | 置換 | `Ctrl+R` |
 
-`Ctrl+F` で「開いているタブ全てから検索」にチェックを入れると、分割表示や未保存の原稿も含めて検索できます。「次を検索」（Enter）と「前を検索」で、現在のタブから順に該当箇所へ移動します。件数は全タブの合計です。チェックを外すと現在のタブだけを検索します。置換は常に現在のタブが対象です。
+`Ctrl+F` で「開いているタブ全てから検索」にチェックを入れると、分割表示や未保存の原稿も含めて検索できます。「次を検索」（Enter）と「前を検索」で、現在のタブから順に該当箇所へ移動します。件数は全タブの合計です。
+
+`Ctrl+R` で「開いているタブ全てを検索・置換」にチェックを入れると、書き換え禁止のタブを除いて検索・置換できます。「置換」は選択中の1件を置換して次の候補に進み、「すべて置換」は対象のタブをまとめて変更します。変更は保存操作をするまで元のファイルに反映されません。元に戻すには各タブで `Ctrl+Z` を押してください。
+
+画面を閉じても、アプリを終了するまで入力を保持します。検索語、正規表現、大文字小文字の区別は検索と置換で共有します。全タブを対象にするチェックは検索と置換で別々に記憶し、初期状態ではどちらも現在のタブだけが対象です。
 
 ### テキスト変換
 
@@ -148,14 +152,14 @@ Windows で Python 3.14、PyInstaller 6.20.0、.NET Framework 4.x の C# コン�
 ```powershell
 python -m pip install -r requirements.txt PyInstaller==6.20.0
 python -m unittest discover -s tests -v
-$out = "dist\v1.8.0"
+$out = "dist\v1.9.0"
 New-Item -ItemType Directory -Path $out -Force | Out-Null
 & "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /target:winexe /optimize+ /codepage:65001 /reference:System.Windows.Forms.dll /reference:System.Drawing.dll /win32icon:NaroEditor.ico "/out:$out\NaroEditorUpdater.exe" NaroEditorUpdater.cs
 python -m PyInstaller --distpath $out NaroEditor.spec
-& .\tests\verify_update.ps1 -OldExe "dist\NaroEditor.exe" -Build $out
+& .\tests\verify_update.ps1 -OldExe "dist\v1.8.0\NaroEditor.exe" -Build $out
 ```
 
-最後のテストには旧版（v1.2.34）の EXE を指定します。テストは `tmp` 配下に旧版と新版のコピーを作り、設定を隔離して実際のウィンドウを開閉します。旧版からアップデータが引き継ぐ環境を再現し、展開先の変更、起動完了通知、置換後のファイルのハッシュを確認します。
+最後のテストには直前の正式版の EXE を指定します。テストは `tmp` 配下に旧版と新版のコピーを作り、設定を隔離して実際のウィンドウを開閉します。旧版からアップデータが引き継ぐ環境を再現し、展開先の変更、起動完了通知、置換後のファイルのハッシュを確認します。
 
 Windows のフォントでプレビューの最終行の描画を確認する場合は、別の PowerShell セッションで次のテストを実行します。
 
@@ -167,6 +171,11 @@ python -m unittest discover -s tests -p test_preview.py -v
 自動更新には同じ GitHub Release に `NaroEditor.exe` と `NaroEditorUpdater.exe` の両方が必要です。実行ログは `%APPDATA%\NaroEditor\updater.log` に記録されます。起動を確認できなかった場合、旧版は本体と同じフォルダの `.bak` ファイルに残ります。
 
 ## 変更履歴
+
+### v1.9.0
+
+- 置換でも開いているすべてのタブを対象にできるようになりました。書き換え禁止のタブは除外します。
+- 検索語と置換後の文字列をアプリ終了まで保持し、検索・置換画面からも `Ctrl+F` と `Ctrl+R` で切り替えられるようになりました。
 
 ### v1.8.0
 

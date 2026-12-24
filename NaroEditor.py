@@ -33,14 +33,14 @@ from PyQt6.QtGui import (
     QTextOption, QStandardItemModel, QStandardItem,
     QTextFormat, QTextFrameFormat, QTextCharFormat, QTextBlockFormat,
     QTextObjectInterface, QPalette, QPen, QPolygon, QCursor, QPixmap, QIcon,
-    QTransform,
+    QTransform, QShortcut,
 )
 
 
 from folder_counts import FOLDER_ROLE, FolderDelegate, FolderScan, path_key
 
 
-APP_VERSION = "1.8.0"
+APP_VERSION = "1.9.0"
 _GITHUB_API_LATEST = "https://api.github.com/repos/s1675dis/NaroEditor/releases/latest"
 
 # アップデータのパス（AppData\Roaming\NaroEditor\NaroEditorUpdater.exe）
@@ -556,7 +556,7 @@ class SearchReplaceDialog(QDialog):
         self._window = parent
         self._editor = editor
         self._mode = mode
-        self._tab_matches: dict[QPlainTextEdit, tuple[int, list[tuple[int, int]]]] = {}
+        self._tab_matches: dict[QPlainTextEdit, tuple[int | None, list[tuple[int, int]]]] = {}
         self._current = -1
         self.setWindowTitle("置換" if mode == "replace" else "検索")
         self.setModal(False)
@@ -566,6 +566,8 @@ class SearchReplaceDialog(QDialog):
         self._re_cb.toggled.connect(self._reset_search)
         self._case_cb.toggled.connect(self._reset_search)
         self.finished.connect(self._reset_search)
+        QShortcut(QKeySequence("Ctrl+F"), self, parent._show_search)
+        QShortcut(QKeySequence("Ctrl+R"), self, parent._show_replace)
 
     def _reset_search(self) -> None:
         self._current = -1
@@ -593,10 +595,13 @@ class SearchReplaceDialog(QDialog):
         self._case_cb = QCheckBox("大文字小文字を区別")
         g.addWidget(self._re_cb, 2, 0, 1, 2)
         g.addWidget(self._case_cb, 2, 2, 1, 2)
-        if self._mode == "search":
-            self._all_tabs_cb = QCheckBox("開いているタブ全てから検索")
-            self._all_tabs_cb.toggled.connect(self._reset_search)
-            g.addWidget(self._all_tabs_cb, 3, 0, 1, 4)
+        self._all_tabs_cb = QCheckBox(
+            "開いているタブ全てを検索・置換" if self._mode == "replace" else "開いているタブ全てから検索"
+        )
+        if self._mode == "replace":
+            self._all_tabs_cb.setToolTip("書き換え禁止のタブは検索・置換の対象から除きます。")
+        self._all_tabs_cb.toggled.connect(self._reset_search)
+        g.addWidget(self._all_tabs_cb, 3, 0, 1, 4)
 
         sep = QFrame()
         sep.setFrameShape(QFrame.Shape.HLine)
@@ -644,12 +649,18 @@ class SearchReplaceDialog(QDialog):
             return None
 
     def _collect(self, pat: re.Pattern) -> dict[QPlainTextEdit, list[tuple[int, int]]]:
-        if self._mode != "search" or not self._all_tabs_cb.isChecked():
+        if not self._all_tabs_cb.isChecked():
             return {self._editor: [m.span() for m in pat.finditer(self._editor.toPlainText())]}
 
         # タブ順を毎回取り直し、本文が変わったタブだけを再検索する。
         results = {}
         for editor in self._window._open_editors():
+            if self._mode == "replace" and editor.isReadOnly():
+                # 現在のタブが書き換え禁止でも、そこを起点に次のタブへ進める。
+                results[editor] = (None, [])
+                if editor is self._editor:
+                    self._current = -1
+                continue
             revision = editor.document().revision()
             cached = self._tab_matches.get(editor)
             if cached is None or cached[0] != revision:
@@ -683,19 +694,25 @@ class SearchReplaceDialog(QDialog):
     def _find_prev(self) -> None:
         self._find(-1)
 
-    def _find(self, step: int) -> None:
-        pat = self._pattern()
-        if pat is None:
-            return
+    def _sync_editor(self) -> None:
         # 分割ペインを閉じた場合など、タブ変更通知がない場合にも追従する。
         active = self._window._editor
         if active is not None and active is not self._editor:
             self.set_editor(active)
+
+    def _find(self, step: int, *, after: int | None = None) -> None:
+        self._sync_editor()
+        pat = self._pattern()
+        if pat is None:
+            return
         groups = self._collect(pat)
         total = sum(map(len, groups.values()))
         if not total:
             self._current = -1
-            self._set_status("見つかりませんでした", ok=False)
+            if after is not None:
+                self._set_status("1 件置換しました")
+            else:
+                self._set_status("見つかりませんでした", ok=False)
             return
 
         # 現在のタブ内の位置を全体の通し番号に変換し、両端で折り返す。
@@ -704,7 +721,11 @@ class SearchReplaceDialog(QDialog):
             if editor is self._editor:
                 break
             offset += len(hits)
-        if self._current < 0:
+        if after is not None:
+            # 挿入した文字列より後に候補がなければ、次のタブへ進む。
+            hits = groups[self._editor]
+            target = offset + next((i for i, (a, _) in enumerate(hits) if a >= after), len(hits))
+        elif self._current < 0:
             target = offset if step > 0 else offset + len(groups[self._editor]) - 1
         else:
             target = offset + self._current + step
@@ -723,8 +744,12 @@ class SearchReplaceDialog(QDialog):
             index -= len(hits)
 
     def _replace_one(self) -> None:
+        self._sync_editor()
         if self._editor.isReadOnly():
-            self._set_status("書き換え禁止です", ok=False)
+            if self._all_tabs_cb.isChecked():
+                self._find_next()
+            else:
+                self._set_status("書き換え禁止です", ok=False)
             return
         pat = self._pattern()
         if pat is None:
@@ -745,46 +770,56 @@ class SearchReplaceDialog(QDialog):
                     self._set_status(str(exc), ok=False)
                     return
                 cur.insertText(replacement)
-                # 置換により件数が変わっても、挿入した文字列の直後から探す。
-                matches = [m.span() for m in pat.finditer(self._editor.toPlainText())]
-                if not matches:
-                    self._current = -1
-                    self._set_status("1 件置換しました")
-                    return
-                self._current = next((i for i, (a, _) in enumerate(matches)
-                                      if a >= start + len(replacement)), 0)
-                self._jump(*matches[self._current])
-                self._set_status(f"{self._current + 1} / {len(matches)} 件")
+                self._find(1, after=start + len(replacement))
                 return
         self._find_next()
 
     def _replace_all(self) -> None:
-        if self._editor.isReadOnly():
+        self._sync_editor()
+        all_tabs = self._all_tabs_cb.isChecked()
+        if not all_tabs and self._editor.isReadOnly():
             self._set_status("書き換え禁止です", ok=False)
             return
         pat = self._pattern()
         if pat is None:
             return
-        content = self._editor.toPlainText()
+        editors = self._window._open_editors() if all_tabs else [self._editor]
         replacement = self._unescape(self._replace.text())
+        changes = []
+        skipped = 0
+        # 置換式のエラー時に一部の原稿だけが変更されないよう、先に結果を準備する。
         try:
             repl = replacement if self._re_cb.isChecked() else lambda m: replacement
-            new_content, count = pat.subn(repl, content)
+            for editor in editors:
+                if editor.isReadOnly():
+                    skipped += 1
+                    continue
+                content = editor.toPlainText()
+                new_content, count = pat.subn(repl, content)
+                if count and new_content != content:
+                    changes.append((editor, new_content, count))
         except (re.error, IndexError) as exc:
             self._set_status(str(exc), ok=False)
             return
-        self._current = -1
-        if count:
-            cursor = self._editor.textCursor()
+        self._reset_search()
+        total = 0
+        for editor, new_content, count in changes:
+            cursor = editor.textCursor()
             cursor.beginEditBlock()
             cursor.select(QTextCursor.SelectionType.Document)
             cursor.insertText(new_content)
             cursor.endEditBlock()
-            self._editor.setTextCursor(cursor)
-        self._set_status(
-            f"{count} 件置換しました" if count else "対象が見つかりませんでした",
-            ok=bool(count),
-        )
+            editor.setTextCursor(cursor)
+            total += count
+        if total:
+            message = f"{total} 件置換しました"
+            if all_tabs:
+                message = f"{len(changes)} タブで " + message
+        else:
+            message = "変更対象がありません"
+        if skipped:
+            message += f"（書き換え禁止 {skipped} タブを除外）"
+        self._set_status(message, ok=bool(total))
 
     def set_editor(self, editor: QPlainTextEdit) -> None:
         """アクティブエディタが切り替わった時にターゲットを更新する。"""
@@ -2726,6 +2761,7 @@ class NaroEditor(QMainWindow):
         self._preview: PreviewWindow | None = None
         self._preview_mode: str = cfg.get("preview_mode", "float")
         self._search_dialog: SearchReplaceDialog | None = None
+        self._search_dialogs: dict[str, SearchReplaceDialog] = {}
         self._speech_dialog = None
         self._drag_editor: CodeEditor | None = None
         self._drag_pane: QTabWidget | None = None
@@ -4090,15 +4126,24 @@ class NaroEditor(QMainWindow):
         e = self._editor
         if e is None:
             return
-        dlg = self._search_dialog
-        if dlg is None or not dlg.isVisible() or dlg._mode != mode:
+        # 入力は起動中のみ保持。全タブ指定は検索から置換に引き継がない。
+        previous = self._search_dialog
+        dlg = self._search_dialogs.get(mode)
+        if dlg is None:
             dlg = SearchReplaceDialog(self, e, mode)
-            self._search_dialog = dlg
-            dlg.show()
-        else:
-            dlg.set_editor(e)
-            dlg.raise_()
-            dlg.activateWindow()
+            self._search_dialogs[mode] = dlg
+        if previous is not None and previous is not dlg:
+            previous.close()
+            dlg._search.setText(previous._search.text())
+            dlg._re_cb.setChecked(previous._re_cb.isChecked())
+            dlg._case_cb.setChecked(previous._case_cb.isChecked())
+        self._search_dialog = dlg
+        dlg.set_editor(e)
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+        dlg._search.setFocus()
+        dlg._search.selectAll()
 
     # ------------------------------------------------------------------
     # Edit menu actions
@@ -4518,7 +4563,10 @@ class NaroEditor(QMainWindow):
 <tr><td>置換</td><td><code>Ctrl+R</code></td></tr>
 </table>
 <p>「開いているタブ全てから検索」にチェックを入れると、分割表示や未保存の原稿も含めて検索できます。
-「次を検索」「前を検索」で該当するタブに移動します。置換は現在のタブだけが対象です。</p>
+「次を検索」「前を検索」で該当するタブに移動します。</p>
+<p>置換画面で「開いているタブ全てを検索・置換」を選ぶと、書き換え禁止のタブを除いて
+1件ずつ置換したり、「すべて置換」でまとめて変更したりできます。元に戻す操作はタブごとに行います。</p>
+<p>検索語と置換後の文字列はアプリ終了まで保持します。全タブを対象にする設定は検索と置換で別々です。</p>
 
 <h2>✒️ 校正機能</h2>
 <table><tr><th>操作</th><th>ショートカット</th><th>変換例</th></tr>
