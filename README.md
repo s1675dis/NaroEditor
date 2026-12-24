@@ -51,6 +51,8 @@
 | 検索 | `Ctrl+F` |
 | 置換 | `Ctrl+R` |
 
+`Ctrl+F` で「開いているタブ全てから検索」にチェックを入れると、分割表示や未保存の原稿も含めて検索できます。「次を検索」（Enter）と「前を検索」で、現在のタブから順に該当箇所へ移動します。件数は全タブの合計です。チェックを外すと現在のタブだけを検索します。置換は常に現在のタブが対象です。
+
 ### テキスト変換
 
 | 操作 | ショートカット |
@@ -146,7 +148,7 @@ Windows で Python 3.14、PyInstaller 6.20.0、.NET Framework 4.x の C# コン�
 ```powershell
 python -m pip install -r requirements.txt PyInstaller==6.20.0
 python -m unittest discover -s tests -v
-$out = "dist\v1.7.0"
+$out = "dist\v1.8.0"
 New-Item -ItemType Directory -Path $out -Force | Out-Null
 & "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /target:winexe /optimize+ /codepage:65001 /reference:System.Windows.Forms.dll /reference:System.Drawing.dll /win32icon:NaroEditor.ico "/out:$out\NaroEditorUpdater.exe" NaroEditorUpdater.cs
 python -m PyInstaller --distpath $out NaroEditor.spec
@@ -165,6 +167,11 @@ python -m unittest discover -s tests -p test_preview.py -v
 自動更新には同じ GitHub Release に `NaroEditor.exe` と `NaroEditorUpdater.exe` の両方が必要です。実行ログは `%APPDATA%\NaroEditor\updater.log` に記録されます。起動を確認できなかった場合、旧版は本体と同じフォルダの `.bak` ファイルに残ります。
 
 ## 変更履歴
+
+### v1.8.0
+
+- 検索に「開いているタブ全てから検索」を追加しました。正規表現と大文字小文字の区別も併用できます。
+- 検索欄で Enter を押すと、検索結果を1件飛ばしてしまう問題を修正しました。
 
 ### v1.7.0
 
