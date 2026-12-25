@@ -12,6 +12,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, APPDATA=home):
     import NaroEditor as n
 from PyQt6.QtTest import QTest
+from PyQt6.QtGui import QInputMethodEvent
 from folder_counts import FolderScan, count_label, path_key
 
 app = n.QApplication.instance() or n.QApplication([])
@@ -955,6 +956,49 @@ class EditorTests(unittest.TestCase):
         self.window._delete_line()
         self.window._ruby_narou()
         self.assertEqual(self.ed.toPlainText(), "abc\ndef")
+
+    def test_docked_preview_waits_for_ime_after_rapid_newlines(self):
+        self.window._preview_mode = "dock"
+        self.window._toggle_preview()
+        browser = self.window._dock_pane._view.browser
+        timer = self.window._preview_update_timer
+        self.ed.setPlainText("本文")
+        self.ed.moveCursor(n.QTextCursor.MoveOperation.End)
+        self.window._force_preview_update()
+        self.ed.setFocus()
+
+        def compose(preedit="", commit=""):
+            event = QInputMethodEvent(preedit, [])
+            if commit:
+                event.setCommitString(commit)
+            app.sendEvent(self.ed, event)
+
+        # 変換確定→改行→次のローマ字入力。変換途中の休止でも描画を保留する。
+        for i in range(3):
+            QTest.keyClick(self.ed, n.Qt.Key.Key_Return)
+            self.assertTrue(timer.isActive())
+            self.assertGreater(timer.interval(), 0)
+            compose("ｓ")
+            if i == 0:
+                QTest.qWait(380)
+                self.assertTrue(timer.isActive())
+                self.assertEqual(self.ed.textCursor().block().layout().preeditAreaText(), "ｓ")
+            self.assertEqual(browser._line_cache, ["本文"])
+            compose("さ")
+            compose(commit="さ")
+        QTest.qWait(380)
+        self.assertFalse(timer.isActive())
+        self.assertEqual(self.ed.toPlainText(), "本文\nさ\nさ\nさ")
+        self.assertEqual(browser._line_cache, ["本文", "さ", "さ", "さ"])
+
+        # 未確定文字を取り消してからの半角入力はそのまま残す。
+        QTest.keyClick(self.ed, n.Qt.Key.Key_Return)
+        compose("ｓ")
+        compose()
+        QTest.keyClicks(self.ed, "sa")
+        QTest.qWait(380)
+        self.assertEqual(browser._line_cache[-1], "sa")
+        self.assertEqual(self.ed.toPlainText(), "本文\nさ\nさ\nさ\nsa")
 
     def test_preview_preserves_full_refresh(self):
         preview = Mock()

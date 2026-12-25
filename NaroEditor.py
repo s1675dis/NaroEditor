@@ -40,7 +40,7 @@ from PyQt6.QtGui import (
 from folder_counts import FOLDER_ROLE, FolderDelegate, FolderScan, path_key
 
 
-APP_VERSION = "1.9.0"
+APP_VERSION = "1.9.1"
 _GITHUB_API_LATEST = "https://api.github.com/repos/s1675dis/NaroEditor/releases/latest"
 
 # アップデータのパス（AppData\Roaming\NaroEditor\NaroEditorUpdater.exe）
@@ -1862,11 +1862,13 @@ class PreviewBrowser(QTextBrowser):
     def update_preview(self, body: str, title: str = "") -> None:
         """全段落を実際の幅でレイアウトし、スクロール中は文書を変更しない。"""
         new_lines = body.split("\n")
-        if (self._body_block is not None and title == self._title_cache
-                and len(new_lines) == len(self._line_cache)):
-            dirty = {i: text for i, text in enumerate(new_lines) if text != self._line_cache[i]}
-            if dirty:
-                self.update_dirty_lines(dirty)
+        if self._body_block is not None and title == self._title_cache:
+            if len(new_lines) != len(self._line_cache):
+                self._update_paragraphs(new_lines)
+            else:
+                dirty = {i: text for i, text in enumerate(new_lines) if text != self._line_cache[i]}
+                if dirty:
+                    self.update_dirty_lines(dirty)
             return
 
         th = self._theme
@@ -1916,6 +1918,46 @@ class PreviewBrowser(QTextBrowser):
 
         cursor.setBlockFormat(body_block)
         cursor.setCharFormat(body_char)
+        self._insert_lines(cursor, new_lines)
+        self._line_cache = new_lines
+        self._title_cache = title
+        self._apply_margins()
+        cursor.endEditBlock()
+
+    def _update_paragraphs(self, lines: list[str]) -> None:
+        """改行の追加・削除時に共通の前後を残し、変更範囲だけを描き直す。"""
+        old = self._line_cache
+        first = 0
+        old_end, new_end = len(old), len(lines)
+        while first < min(old_end, new_end) and old[first] == lines[first]:
+            first += 1
+        while (first < old_end and first < new_end
+               and old[old_end - 1] == lines[new_end - 1]):
+            old_end -= 1
+            new_end -= 1
+
+        # 純粋な挿入・削除でも両側に少なくとも1段落を含め、段落区切りを保つ。
+        if first == old_end or first == new_end:
+            if first:
+                first -= 1
+            else:
+                old_end += 1
+                new_end += 1
+        doc = self.document()
+        offset = 1 if self._title_cache.strip() else 0
+        cursor = QTextCursor(doc.findBlockByNumber(offset + first))
+        last = doc.findBlockByNumber(offset + old_end - 1)
+        cursor.setPosition(last.position() + last.length() - 1, QTextCursor.MoveMode.KeepAnchor)
+        cursor.beginEditBlock()
+        cursor.removeSelectedText()
+        cursor.setBlockFormat(self._body_block)
+        cursor.setCharFormat(self._body_char)
+        self._insert_lines(cursor, lines[first:new_end])
+        cursor.endEditBlock()
+        self._line_cache = lines
+
+    def _insert_lines(self, cursor: QTextCursor, new_lines: list[str]) -> None:
+        body_block, body_char = self._body_block, self._body_char
         # 通常の段落はまとめて挿入し、ルビ・傍点・区切り線だけ個別に書式を設定する。
         plain = []
         for i, line in enumerate(new_lines):
@@ -1932,10 +1974,6 @@ class PreviewBrowser(QTextBrowser):
                 cursor.insertBlock(body_block, body_char)
         if plain:
             cursor.insertText("\n".join(plain))
-        self._line_cache = new_lines
-        self._title_cache = title
-        self._apply_margins()
-        cursor.endEditBlock()
 
     def update_dirty_lines(self, dirty: dict[int, str]) -> bool:
         """指定行のみ差分更新する。全再構築が必要な場合は True を返す。"""
@@ -2782,7 +2820,7 @@ class NaroEditor(QMainWindow):
         self._autosave_timer.start()
         self._preview_update_timer = QTimer(self)
         self._preview_update_timer.setSingleShot(True)
-        self._preview_update_timer.timeout.connect(self._do_preview_update)
+        self._preview_update_timer.timeout.connect(self._update_preview_when_idle)
         self._preview_editor_block_count: int = 0
         self._preview_dirty_lines: dict[int, str] | None = None
         # クラッシュ判定はロックファイル作成より前に行う
@@ -4049,15 +4087,14 @@ class NaroEditor(QMainWindow):
 
     def _on_editor_change(self, ed: "CodeEditor",
                           pos: int, removed: int, added: int) -> None:
-        """行数が変化した（改行・行削除）なら即時全再構築、文字入力のみなら差分更新を 300ms デバウンスで行う。"""
+        """改行直後の打鍵を妨げないよう、行数の変更も通常入力と同様にまとめる。"""
         if ed is not self._editor:
             return
         new_count = ed.document().blockCount()
-        # 比較対象は最後に描画した行数。描画前の連続入力で全更新を取り消さない。
+        # 行数が一度でも変わったら、更新時に前回の本文と比較して該当範囲を求める。
         pending_full = self._preview_update_timer.isActive() and self._preview_dirty_lines is None
         if pending_full or new_count != self._preview_editor_block_count:
             self._preview_dirty_lines = None
-            self._preview_update_timer.start(0)
         else:
             doc = ed.document()
             start_blk = doc.findBlock(pos)
@@ -4068,7 +4105,15 @@ class NaroEditor(QMainWindow):
             while blk.isValid() and blk.blockNumber() <= end_blk.blockNumber():
                 self._preview_dirty_lines[blk.blockNumber()] = blk.text()
                 blk = blk.next()
+        self._preview_update_timer.start(300)
+
+    def _update_preview_when_idle(self) -> None:
+        # 未確定のローマ字や候補選択中の文節を確定させず、変換終了まで待つ。
+        editor = self._editor
+        if editor is not None and editor.textCursor().block().layout().preeditAreaText():
             self._preview_update_timer.start(300)
+            return
+        self._do_preview_update()
 
     def _force_preview_update(self) -> None:
         """強制的に全再構築でプレビューを更新する（タブ切替・テーマ変更等）。"""

@@ -132,3 +132,28 @@ class PreviewScrollTests(unittest.TestCase):
         pane.set_content("短い文章", "題")
         app.processEvents()
         self.assertEqual(bar.maximum(), 0)
+
+    def test_newlines_only_rebuild_changed_paragraphs(self):
+        _, pane = self.preview(True)
+        browser = pane._view.browser
+        for title in ("", "題"):
+            body = "長い原稿です。\n" * 200 + "最後"
+            pane.set_content(body, title)
+            with patch.object(browser, "_insert_lines", wraps=browser._insert_lines) as insert:
+                pane.set_content(body + "\n追記", title)
+                self.assertEqual(insert.call_args.args[1], ["最後", "追記"])
+            for changed in ("先頭\n" + body, body, body.replace("です。", "です。\n───", 1),
+                            body + "\n\n", "😀\n|漢字《かんじ》\n───\n最後", "最後", "", "\n"):
+                pane.set_content(changed, title)
+                reference = n.PreviewBrowser()
+                reference.set_theme(pane.theme_id)
+                reference.update_preview(changed, title)
+                self.assertEqual(browser.toPlainText(), reference.toPlainText())
+                self.assertEqual(browser._line_cache, changed.split("\n"))
+                doc = browser.document()
+                for i in range(doc.blockCount()):
+                    actual = doc.findBlockByNumber(i).blockFormat()
+                    expected = reference.document().findBlockByNumber(i).blockFormat()
+                    self.assertEqual(actual.alignment(), expected.alignment())
+                    self.assertEqual(actual.lineHeight(), expected.lineHeight())
+                reference.deleteLater()

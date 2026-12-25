@@ -152,11 +152,11 @@ Windows で Python 3.14、PyInstaller 6.20.0、.NET Framework 4.x の C# コン�
 ```powershell
 python -m pip install -r requirements.txt PyInstaller==6.20.0
 python -m unittest discover -s tests -v
-$out = "dist\v1.9.0"
+$out = "dist\v1.9.1"
 New-Item -ItemType Directory -Path $out -Force | Out-Null
 & "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /target:winexe /optimize+ /codepage:65001 /reference:System.Windows.Forms.dll /reference:System.Drawing.dll /win32icon:NaroEditor.ico "/out:$out\NaroEditorUpdater.exe" NaroEditorUpdater.cs
 python -m PyInstaller --distpath $out NaroEditor.spec
-& .\tests\verify_update.ps1 -OldExe "dist\v1.8.0\NaroEditor.exe" -Build $out
+& .\tests\verify_update.ps1 -OldExe "dist\v1.9.0\NaroEditor.exe" -Build $out
 ```
 
 最後のテストには直前の正式版の EXE を指定します。テストは `tmp` 配下に旧版と新版のコピーを作り、設定を隔離して実際のウィンドウを開閉します。旧版からアップデータが引き継ぐ環境を再現し、展開先の変更、起動完了通知、置換後のファイルのハッシュを確認します。
@@ -168,9 +168,15 @@ $env:QT_QPA_PLATFORM = "windows"
 python -m unittest discover -s tests -p test_preview.py -v
 ```
 
+`python tests/benchmark_typing.py` は、約4,000行の原稿で改行・変換中・確定のイベントを連続して送り、入力待ち時間を測定します。Windows の実際の IME によるローマ字変換は測定対象外です。
+
 自動更新には同じ GitHub Release に `NaroEditor.exe` と `NaroEditorUpdater.exe` の両方が必要です。実行ログは `%APPDATA%\NaroEditor\updater.log` に記録されます。起動を確認できなかった場合、旧版は本体と同じフォルダの `.bak` ファイルに残ります。
 
 ## 変更履歴
+
+### v1.9.1
+
+- 長文のプレビューを表示しながら改行すると、次の入力処理が遅れる問題を修正しました。改行時も変更部分だけを更新し、IME の未確定文字がある間は編集に伴うプレビュー更新を待ちます。
 
 ### v1.9.0
 
