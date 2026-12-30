@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -53,6 +54,62 @@ class EditorTests(unittest.TestCase):
             self.window.close()
         self.window.deleteLater()
         n.QApplication.sendPostedEvents(None, n.QEvent.Type.DeferredDelete)
+
+    def test_activate_restores_editor_or_modal_without_losing_draft(self):
+        self.ed.insertPlainText("保存していない本文")
+        self.ed.selectAll()
+        self.window.showMaximized()
+        self.window.showMinimized()
+        n._activate_existing_window(self.window)
+        self.assertFalse(self.window.isMinimized())
+        self.assertTrue(self.window.isMaximized())
+        self.assertIs(self.window.focusWidget(), self.ed)
+        self.assertEqual(self.ed.textCursor().selectedText(), "保存していない本文")
+        self.assertTrue(self.ed.document().isModified())
+
+        dialog = n.QDialog(self.window)
+        dialog.setAttribute(n.Qt.WidgetAttribute.WA_DontShowOnScreen)
+        dialog.setModal(True)
+        dialog.show()
+        with patch.object(dialog, "activateWindow") as activate:
+            n._activate_existing_window(self.window)
+            activate.assert_called_once()
+        dialog.reject()
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows named events")
+    def test_instance_signal_survives_startup_and_releases_on_exit(self):
+        from PyQt6.QtCore import QWinEventNotifier
+        profile = str(self.root / "NaroEditor")
+        os.makedirs(profile)
+        marker = Path(profile) / "session.lock"
+        marker.write_text("existing session")
+        env = dict(os.environ, APPDATA=str(self.root), LOCALAPPDATA=str(self.root),
+                   QT_QPA_PLATFORM="offscreen")
+        with n._instance_event(profile) as event:
+            self.assertIsNotNone(event)
+            # 別プロセスで本物の起動処理を通し、復旧判定より先に終了することを確認。
+            subprocess.run([sys.executable, n.__file__], env=env, timeout=15, check=True)
+            self.assertEqual(marker.read_text(), "existing session")
+            self.assertFalse((Path(profile) / "config.json").exists())
+            notifier = QWinEventNotifier(event)
+            hits = []
+            notifier.activated.connect(lambda: hits.append(True))
+            try:
+                for expected in (1, 2):
+                    if expected == 2:
+                        with n._instance_event(profile) as duplicate:
+                            self.assertIsNone(duplicate)
+                    for _ in range(100):
+                        QTest.qWait(10)
+                        if len(hits) == expected:
+                            break
+                    self.assertEqual(len(hits), expected)
+                with n._instance_event(str(self.root)) as separate:
+                    self.assertIsNotNone(separate)
+            finally:
+                notifier.setEnabled(False)
+        with n._instance_event(profile) as reopened:
+            self.assertIsNotNone(reopened)
 
     def add_project(self, path):
         with patch.object(n.QFileDialog, "getExistingDirectory", return_value=str(path)):

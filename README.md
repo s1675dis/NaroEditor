@@ -8,6 +8,8 @@
 
 起動時に実行に必要なファイルを一時フォルダに展開します。更新の確認は起動時に自動で行い、「ヘルプ」からも実行できます。更新を選ぶと、未保存の原稿を確認してから再起動します。保存確認でキャンセルすると更新も中止します。
 
+起動中にもう一度 NaroEditor を開くと、既存のウィンドウを前面に戻します。最小化中は元の表示状態に復帰し、保存確認などのダイアログが開いている場合はそのダイアログを表示します。
+
 ## 機能
 
 - **マルチタブ / 分割ペイン** — タブを左右・上下に分割して同時編集
@@ -152,11 +154,11 @@ Windows で Python 3.14、PyInstaller 6.20.0、.NET Framework 4.x の C# コン�
 ```powershell
 python -m pip install -r requirements.txt PyInstaller==6.20.0
 python -m unittest discover -s tests -v
-$out = "dist\v1.9.1"
+$out = "dist\v1.9.2"
 New-Item -ItemType Directory -Path $out -Force | Out-Null
 & "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /target:winexe /optimize+ /codepage:65001 /reference:System.Windows.Forms.dll /reference:System.Drawing.dll /win32icon:NaroEditor.ico "/out:$out\NaroEditorUpdater.exe" NaroEditorUpdater.cs
 python -m PyInstaller --distpath $out NaroEditor.spec
-& .\tests\verify_update.ps1 -OldExe "dist\v1.9.0\NaroEditor.exe" -Build $out
+& .\tests\verify_update.ps1 -OldExe "dist\v1.9.1\NaroEditor.exe" -Build $out
 ```
 
 最後のテストには直前の正式版の EXE を指定します。テストは `tmp` 配下に旧版と新版のコピーを作り、設定を隔離して実際のウィンドウを開閉します。旧版からアップデータが引き継ぐ環境を再現し、展開先の変更、起動完了通知、置換後のファイルのハッシュを確認します。
@@ -173,6 +175,10 @@ python -m unittest discover -s tests -p test_preview.py -v
 自動更新には同じ GitHub Release に `NaroEditor.exe` と `NaroEditorUpdater.exe` の両方が必要です。実行ログは `%APPDATA%\NaroEditor\updater.log` に記録されます。起動を確認できなかった場合、旧版は本体と同じフォルダの `.bak` ファイルに残ります。
 
 ## 変更履歴
+
+### v1.9.2
+
+- 二重起動を防ぎ、起動済みのウィンドウにフォーカスを戻すようにしました。後から起動したプロセスはセッションや復旧データを変更せずに終了します。
 
 ### v1.9.1
 

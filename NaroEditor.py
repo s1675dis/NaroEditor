@@ -17,6 +17,8 @@ import tempfile
 import hashlib
 import ctypes
 import ctypes.wintypes
+from contextlib import contextmanager
+import mmap
 import chardet
 
 from PyQt6.QtWidgets import (
@@ -40,13 +42,44 @@ from PyQt6.QtGui import (
 from folder_counts import FOLDER_ROLE, FolderDelegate, FolderScan, path_key
 
 
-APP_VERSION = "1.9.1"
+APP_VERSION = "1.9.2"
 _GITHUB_API_LATEST = "https://api.github.com/repos/s1675dis/NaroEditor/releases/latest"
 
 # アップデータのパス（AppData\Roaming\NaroEditor\NaroEditorUpdater.exe）
 _UPDATER_DIR  = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "NaroEditor")
 _UPDATER_NAME = "NaroEditorUpdater.exe"
 _UPDATER_PATH = os.path.join(_UPDATER_DIR, _UPDATER_NAME)
+
+
+@contextmanager
+def _instance_event(profile: str):
+    """起動権と前面表示の通知を兼ねる。復旧用の session.lock には触れない。"""
+    path = os.path.normcase(os.path.realpath(profile))
+    name = "Local\\NaroEditor.Activate." + hashlib.sha256(os.fsencode(path)).hexdigest()
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateEventW.restype = ctypes.wintypes.HANDLE
+    # 自動リセット。ウィンドウ作成前の起動要求もイベントループ開始まで残る。
+    ctypes.set_last_error(0)
+    event = kernel.CreateEventW(None, False, False, name)
+    error = ctypes.get_last_error()
+    if not event:
+        raise ctypes.WinError(error)
+    handle = ctypes.wintypes.HANDLE(event)
+    try:
+        # PID は前面表示の権限を既存プロセスに渡すためだけに使う。
+        with mmap.mmap(-1, 4, tagname=name + ".pid") as owner:
+            if error == 183:  # ERROR_ALREADY_EXISTS
+                pid = int.from_bytes(owner[:], "little")
+                if pid and pid != 0xffffffff:
+                    ctypes.windll.user32.AllowSetForegroundWindow(ctypes.wintypes.DWORD(pid))
+                if not kernel.SetEvent(handle):
+                    raise ctypes.WinError(ctypes.get_last_error())
+                yield None
+            else:
+                owner[:] = os.getpid().to_bytes(4, "little")
+                yield event
+    finally:
+        kernel.CloseHandle(handle)
 
 
 def _notify_updater() -> None:
@@ -4739,15 +4772,40 @@ class NaroEditor(QMainWindow):
 
 
 # ---------------------------------------------------------------------------
-if __name__ == "__main__":
+def _activate_existing_window(window: NaroEditor) -> None:
+    if window.isMinimized():
+        window.setWindowState(window.windowState() & ~Qt.WindowState.WindowMinimized)
+    # 保存確認や復旧ダイアログが操作を待っている場合は、そちらを前面に戻す。
+    target = QApplication.activeModalWidget() or window
+    target.raise_()
+    target.activateWindow()
+    if target is window and window._editor is not None:
+        window._editor.setFocus()
+
+
+def _main() -> int:
+    from PyQt6.QtCore import QWinEventNotifier
+
     # ANGLE/DirectX を使用することで、OpenGL ドライバーが不安定な環境でも
     # Qt のレンダリングを安定させる。
     os.environ.setdefault("QT_OPENGL", "angle")
 
     app = QApplication(sys.argv)
-    app.setStyle("Fusion")
-    app.setStyleSheet(APP_QSS)
-    window = NaroEditor()
-    window.show()
-    QTimer.singleShot(0, _notify_updater)
-    sys.exit(app.exec())
+    with _instance_event(_APP_DIR) as event:
+        if event is None:
+            return 0
+        app.setStyle("Fusion")
+        app.setStyleSheet(APP_QSS)
+        window = NaroEditor()
+        window.show()
+        notifier = QWinEventNotifier(event)
+        notifier.activated.connect(lambda: _activate_existing_window(window))
+        QTimer.singleShot(0, _notify_updater)
+        try:
+            return app.exec()
+        finally:
+            notifier.setEnabled(False)
+
+
+if __name__ == "__main__":
+    sys.exit(_main())
